@@ -32,7 +32,10 @@ $level = if ($eventCfg -and $eventCfg.level) { $eventCfg.level } else { 'sound+p
 if ($level -eq 'off') { exit 0 }
 
 $soundName = if ($eventCfg -and $eventCfg.sound) { $eventCfg.sound } else { '' }
-$soundPath = if ($winSounds.ContainsKey($soundName)) { $winSounds[$soundName] } else { 'C:\Windows\Media\Windows Notify.wav' }
+# Precedence: preset name -> existing file path on disk -> default.
+$soundPath = if ($winSounds.ContainsKey($soundName)) { $winSounds[$soundName] }
+             elseif ($soundName -and (Test-Path $soundName)) { $soundName }
+             else { 'C:\Windows\Media\Windows Notify.wav' }
 
 # Play sound
 if ($level -eq 'sound+popup' -or $level -eq 'sound') {

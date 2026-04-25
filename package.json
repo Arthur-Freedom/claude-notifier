@@ -2,7 +2,7 @@
   "name": "claude-notifier",
   "displayName": "Claude Notifier",
   "description": "Plays distinct sounds when Claude Code finishes a task or needs your input",
-  "version": "2.2.0",
+  "version": "2.2.0-custom.1",
   "icon": "media/icon.png",
   "publisher": "SingularityInc",
   "repository": {
@@ -39,9 +39,8 @@
         },
         "claudeNotifier.taskCompleted.sound": {
           "type": "string",
-          "enum": ["Basso", "Blow", "Bottle", "Frog", "Funk", "Glass", "Hero", "Morse", "Ping", "Pop", "Purr", "Sosumi", "Submarine", "Tink", "Windows Notify", "tada", "chimes", "chord", "ding", "notify", "ringin", "Windows Background"],
           "default": "Hero",
-          "description": "Sound preset when Claude finishes a task. macOS: Basso–Tink. Windows: Windows Notify–Windows Background."
+          "description": "Sound when Claude finishes a task. Either a preset name (macOS: Basso, Blow, Bottle, Frog, Funk, Glass, Hero, Morse, Ping, Pop, Purr, Sosumi, Submarine, Tink — Windows: Windows Notify, tada, chimes, chord, ding, notify, ringin, Windows Background) OR an absolute path to a .wav/.aiff file."
         },
         "claudeNotifier.needsPermission.level": {
           "type": "string",
@@ -57,9 +56,8 @@
         },
         "claudeNotifier.needsPermission.sound": {
           "type": "string",
-          "enum": ["Basso", "Blow", "Bottle", "Frog", "Funk", "Glass", "Hero", "Morse", "Ping", "Pop", "Purr", "Sosumi", "Submarine", "Tink", "Windows Notify", "tada", "chimes", "chord", "ding", "notify", "ringin", "Windows Background"],
           "default": "Glass",
-          "description": "Sound preset when Claude needs permission. macOS: Basso–Tink. Windows: Windows Notify–Windows Background."
+          "description": "Sound when Claude needs permission. Either a preset name OR an absolute path to a .wav/.aiff file."
         },
         "claudeNotifier.asksQuestion.level": {
           "type": "string",
@@ -75,9 +73,8 @@
         },
         "claudeNotifier.asksQuestion.sound": {
           "type": "string",
-          "enum": ["Basso", "Blow", "Bottle", "Frog", "Funk", "Glass", "Hero", "Morse", "Ping", "Pop", "Purr", "Sosumi", "Submarine", "Tink", "Windows Notify", "tada", "chimes", "chord", "ding", "notify", "ringin", "Windows Background"],
           "default": "Funk",
-          "description": "Sound preset when Claude asks a question. macOS: Basso–Tink. Windows: Windows Notify–Windows Background."
+          "description": "Sound when Claude asks a question. Either a preset name OR an absolute path to a .wav/.aiff file."
         },
         "claudeNotifier.doneDebounceMs": {
           "type": "number",

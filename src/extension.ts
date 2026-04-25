@@ -38,14 +38,24 @@ const WIN_SOUNDS: Record<string, string> = {
   "ringin": "C:\\Windows\\Media\\ringin.wav", "Windows Background": "C:\\Windows\\Media\\Windows Background.wav",
 };
 
+// Resolve a sound config value to an absolute path.
+// Precedence: preset name → existing file path on disk → default.
+// Lets users point `*.sound` settings at their own .wav/.aiff files.
+function resolveSoundPath(soundName: string, presets: Record<string, string>, fallback: string): string {
+  if (presets[soundName]) return presets[soundName];
+  if (soundName && fs.existsSync(soundName)) return soundName;
+  return fallback;
+}
+
 function playLocalSound(soundName: string, defaultMac: string, defaultWin: string) {
   if (IS_WIN) {
-    const soundPath = WIN_SOUNDS[soundName] || defaultWin;
-    const ps = `$s='${soundPath}'; if(Test-Path $s){(New-Object Media.SoundPlayer $s).PlaySync()}else{[console]::Beep(800,300)}`;
+    const soundPath = resolveSoundPath(soundName, WIN_SOUNDS, defaultWin);
+    const escaped = soundPath.replace(/'/g, "''");
+    const ps = `$s='${escaped}'; if(Test-Path $s){(New-Object Media.SoundPlayer $s).PlaySync()}else{[console]::Beep(800,300)}`;
     exec(`powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(ps, "utf16le").toString("base64")}`, { timeout: 5000 });
   } else {
-    const soundPath = MACOS_SOUNDS[soundName] || defaultMac;
-    exec(`afplay "${soundPath}"`);
+    const soundPath = resolveSoundPath(soundName, MACOS_SOUNDS, defaultMac);
+    exec(`afplay "${soundPath.replace(/"/g, '\\"')}"`);
   }
 }
 

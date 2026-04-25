@@ -31,8 +31,15 @@ const WIN_SOUNDS = {
 };
 
 function resolveSound(name, defaultMac, defaultWin) {
-  if (USE_WIN) return WIN_SOUNDS[name] || defaultWin;
-  return MACOS_SOUNDS[name] || defaultMac;
+  // Precedence: preset name -> existing file path on disk -> default.
+  if (USE_WIN) {
+    if (WIN_SOUNDS[name]) return WIN_SOUNDS[name];
+    if (name && fs.existsSync(name)) return name;
+    return defaultWin;
+  }
+  if (MACOS_SOUNDS[name]) return MACOS_SOUNDS[name];
+  if (name && fs.existsSync(name)) return name;
+  return defaultMac;
 }
 
 function readConfig() {

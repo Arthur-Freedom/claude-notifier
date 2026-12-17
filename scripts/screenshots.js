@@ -1,7 +1,19 @@
 'use strict';
-// Screenshots of Claude Notifier 99.1.0 running in an isolated, headless
-// VS Code (code serve-web). Home folder is D:\tmp\cn-shot\home, so nothing
-// touches the real ~/.claude. Sounds and OS balloons are off (DRY_RUN).
+// Screenshots of Claude Notifier running in an isolated, headless VS Code,
+// driven by the real hook with prompt ids like Claude Code's. Nothing touches
+// the real ~/.claude, and sounds and OS balloons are off.
+//
+// Setup used for screenshots/ (2026-12-18):
+//   1. With USERPROFILE and HOME set to D:\tmp\cn-shot\home, plus
+//      CLAUDE_NOTIFIER_DRY_RUN=1, start:
+//        code serve-web --host 127.0.0.1 --port 8917 --without-connection-token
+//          --accept-server-license-terms --server-data-dir D:\tmp\cn-shot\server
+//          --default-folder D:\tmp\cn-shot\work
+//      The server download (~1 GB) lands in the REAL ~/.vscode/cli/serve-web:
+//      delete it afterwards.
+//   2. Install the vsix with that server's bin/code-server.cmd
+//      --install-extension <vsix> --extensions-dir D:\tmp\cn-shot\server\extensions
+//   3. node scripts/screenshots.js  (Playwright is loaded from another checkout)
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const fs = require('fs');
 const path = require('path');
@@ -15,27 +27,36 @@ const OUT = path.join(ROOT, 'shots');
 fs.mkdirSync(OUT, { recursive: true });
 fs.mkdirSync(path.join(ROOT, 'transcripts'), { recursive: true });
 
-const human = (text) => ({ type: 'user', isSidechain: false, turnOrigin: 'human', origin: { kind: 'human' }, message: { role: 'user', content: [{ type: 'text', text }] } });
-const agentLaunch = (id) => ({ type: 'user', isSidechain: false, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: [{ type: 'text', text: 'Async agent launched successfully.' }] }] }, toolUseResult: { isAsync: true, status: 'async_launched', agentId: id } });
-const wake = (id) => ({ type: 'user', isSidechain: false, turnOrigin: 'task_notification', promptSource: 'system', origin: { kind: 'task-notification' }, message: { role: 'user', content: `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n</task-notification>` } });
-
-function transcript(name, lines) {
+/** One demo chat: a transcript file plus Stop calls through the real hook. */
+function chat(name, title) {
   const file = path.join(ROOT, 'transcripts', `${name}.jsonl`);
-  fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
-  return file;
+  fs.writeFileSync(file, '');
+  const add = (o) => fs.appendFileSync(file, `${JSON.stringify(o)}\n`);
+  const titled = () => add({ type: 'ai-title', aiTitle: title });
+  return {
+    youSay(text, promptId) {
+      add({ type: 'user', isSidechain: false, promptId, turnOrigin: 'human', origin: { kind: 'human' }, message: { role: 'user', content: [{ type: 'text', text }] } });
+      titled();
+    },
+    launchAgents(ids, promptId) {
+      for (const id of ids) add({ type: 'user', isSidechain: false, promptId, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: [{ type: 'text', text: 'Async agent launched successfully.' }] }] }, toolUseResult: { isAsync: true, status: 'async_launched', agentId: id } });
+    },
+    agentReports(id, promptId) {
+      add({ type: 'user', isSidechain: false, promptId, turnOrigin: 'task_notification', promptSource: 'system', origin: { kind: 'task-notification' }, message: { role: 'user', content: `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n</task-notification>` } });
+      titled();
+    },
+    stop(promptId, runningIds) {
+      const tasks = runningIds.map((id) => ({ id, type: 'subagent', status: 'running', description: `research ${id}`, agent_type: 'general-purpose' }));
+      const payload = { session_id: `demo-${name}`, transcript_path: file, cwd: WORK, hook_event_name: 'Stop', stop_hook_active: false, prompt_id: promptId, background_tasks: tasks, session_crons: [] };
+      const r = spawnSync(process.execPath, [path.join(HOOK_DIR, 'on-stop.js')], {
+        input: JSON.stringify(payload),
+        env: { ...process.env, USERPROFILE: HOME, HOME, CLAUDE_NOTIFIER_DRY_RUN: '1' },
+        encoding: 'utf8', timeout: 15000,
+      });
+      if (r.status !== 0) throw new Error(`hook failed: ${r.stderr}`);
+    },
+  };
 }
-
-function stop(sessionId, file, tasks) {
-  const payload = { session_id: sessionId, transcript_path: file, cwd: WORK, hook_event_name: 'Stop', stop_hook_active: false, background_tasks: tasks, session_crons: [] };
-  const r = spawnSync(process.execPath, [path.join(HOOK_DIR, 'on-stop.js')], {
-    input: JSON.stringify(payload),
-    env: { ...process.env, USERPROFILE: HOME, HOME, CLAUDE_NOTIFIER_DRY_RUN: '1' },
-    encoding: 'utf8', timeout: 15000,
-  });
-  if (r.status !== 0) throw new Error(`hook failed: ${r.stderr}`);
-}
-
-const agent = (id, d) => ({ id, type: 'subagent', status: 'running', description: d, agent_type: 'general-purpose' });
 
 let browser;
 (async () => {
@@ -44,51 +65,75 @@ let browser;
   await page.goto('http://127.0.0.1:8917/');
   const bar = page.locator('.statusbar-item', { hasText: 'Claude' }).first();
   await bar.waitFor({ timeout: 120000 }).catch(async (e) => { await page.screenshot({ path: path.join(OUT, 'fail.png') }); throw e; });
-  // Let activation finish (marker written, hooks installed in the isolated home).
   for (let i = 0; i < 60 && !fs.existsSync(path.join(HOOK_DIR, 'on-stop.js')); i++) await page.waitForTimeout(500);
   await page.waitForTimeout(3000);
-  // Clear any start-up toasts.
+  const shot = async (name) => { await page.waitForTimeout(800); await page.screenshot({ path: path.join(OUT, `${name}.png`) }); };
+  const toast = (text) => page.locator('.notification-toast', { hasText: text }).first().waitFor({ timeout: 15000 });
+  const clearToasts = async () => {
+    await page.keyboard.press('Control+Shift+P');
+    await page.keyboard.type('Notifications: Clear All Notifications');
+    await page.waitForTimeout(600);
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(800);
+  };
+  const working = (n) => page.locator('.statusbar-item', { hasText: `${n} working` }).first().waitFor({ timeout: 15000 });
+  const unhover = async () => { await page.mouse.move(640, 150); await page.keyboard.press('Escape'); await page.waitForTimeout(1500); };
+  const idle = () => page.waitForFunction(() => [...document.querySelectorAll('.statusbar-item')].some((e) => /Claude$/.test(e.textContent.trim())), null, { timeout: 15000 });
   await page.keyboard.press('Escape');
 
-  // Chat A: started 3 research agents for this request; one has reported back.
-  const fileA = transcript('a', [
-    { type: 'ai-title', aiTitle: 'Demo chat A: compare three charting libraries' },
-    human('compare three charting libraries with 3 agents'),
-    agentLaunch('agent-1'), agentLaunch('agent-2'), agentLaunch('agent-3'),
-    wake('agent-1'),
-    { type: 'ai-title', aiTitle: 'Demo chat A: compare three charting libraries' },
-  ]);
-  // Chat B: a plain request with nothing in the background.
-  const fileB = transcript('b', [
-    { type: 'ai-title', aiTitle: 'Demo chat B: fix the README typo' },
-    human('fix the typo in the README'),
-    { type: 'ai-title', aiTitle: 'Demo chat B: fix the README typo' },
-  ]);
-
-  // 1. Agent 1 of 3 finished in chat A -> the old notifier rang here.
-  stop('demo-chat-a-0000', fileA, [agent('agent-2', 'library B'), agent('agent-3', 'library C')]);
-  await page.locator('.statusbar-item', { hasText: '1 working' }).first().waitFor({ timeout: 15000 });
-  await page.waitForTimeout(800);
-  await page.screenshot({ path: path.join(OUT, '1-agent-finished-no-ring.png') });
+  // Scenario 1: agents started for your current message.
+  const a = chat('a', 'Demo chat A: compare three charting libraries');
+  const b = chat('b', 'Demo chat B: fix the README typo');
+  a.youSay('compare three charting libraries with 3 agents', 'a1');
+  a.launchAgents(['a-ag1', 'a-ag2', 'a-ag3'], 'a1');
+  a.agentReports('a-ag1', 'a2');
+  a.stop('a2', ['a-ag2', 'a-ag3']); // agent 1 of 3 reported back
+  await working(1);
+  await shot('1-agent-finished-no-ring');
   await bar.hover();
   await page.waitForTimeout(1500);
-  await page.screenshot({ path: path.join(OUT, '2-tooltip.png') });
-  await page.mouse.move(600, 300);
+  await shot('2-tooltip');
+  await unhover();
+  b.youSay('fix the typo in the README', 'b1');
+  b.stop('b1', []);
+  await toast('Demo chat B');
+  await shot('3-real-finish-rings');
+  a.agentReports('a-ag2', 'a3');
+  a.agentReports('a-ag3', 'a4');
+  a.stop('a4', []);
+  await toast('Demo chat A');
+  await idle();
+  await shot('4-chat-a-done');
+  await clearToasts();
 
-  // 2. Chat B really finished -> it rings, after the 2 s settle time.
-  stop('demo-chat-b-0000', fileB, []);
-  const toastB = page.locator('.notification-toast', { hasText: 'Demo chat B' }).first();
-  await toastB.waitFor({ timeout: 15000 });
-  await page.waitForTimeout(800);
-  await page.screenshot({ path: path.join(OUT, '3-real-finish-rings.png') });
+  // Scenario 2 (the 99.1.2 fix): agents from an EARLIER message report back.
+  const c = chat('c', 'Demo chat C: audit the API docs');
+  c.youSay('audit the API docs with 3 agents', 'c1');
+  c.launchAgents(['c-ag1', 'c-ag2', 'c-ag3'], 'c1');
+  c.stop('c1', ['c-ag1', 'c-ag2', 'c-ag3']);
+  await working(1);
+  c.youSay('how is it going?', 'c2');
+  c.stop('c2', ['c-ag1', 'c-ag2', 'c-ag3']); // Claude answered the new message
+  await toast('Demo chat C');
+  await shot('5-new-message-answered');
+  await clearToasts();
+  c.agentReports('c-ag1', 'c3');
+  c.stop('c3', ['c-ag2', 'c-ag3']); // agent 1 of 3 reported back: 99.1.1 rang here
+  await working(1);
+  await page.waitForTimeout(3500); // longer than the 2 s settle time: no toast may appear
+  await bar.hover();
+  await page.waitForTimeout(1500);
+  await shot('6-earlier-agent-reported-no-ring');
+  await unhover();
+  c.agentReports('c-ag2', 'c4');
+  c.stop('c4', ['c-ag3']);
+  c.agentReports('c-ag3', 'c5');
+  c.stop('c5', []);
+  await toast('Demo chat C');
+  await idle();
+  await shot('7-chat-c-done');
 
-  // 3. Chat A's last agents report back and it writes its answer -> rings.
-  fs.appendFileSync(fileA, [wake('agent-2'), wake('agent-3'), { type: 'ai-title', aiTitle: 'Demo chat A: compare three charting libraries' }].map((l) => JSON.stringify(l)).join('\n') + '\n');
-  stop('demo-chat-a-0000', fileA, []);
-  await page.locator('.notification-toast', { hasText: 'Demo chat A' }).first().waitFor({ timeout: 15000 });
-  await page.waitForTimeout(800);
-  await page.screenshot({ path: path.join(OUT, '4-chat-a-done.png') });
-
+  const toastsNow = await page.locator('.notification-toast').count();
+  console.log(`toasts on screen at the end: ${toastsNow}`);
   console.log(fs.readFileSync(path.join(HOOK_DIR, 'notifier.log'), 'utf8'));
-  await browser.close();
 })().catch((e) => { console.error(e); process.exitCode = 1; }).finally(() => browser?.close());

@@ -92,9 +92,9 @@ function isShellLike(task) {
 /**
  * Decide whether a Stop event means the chat is really finished.
  * @param {any} payload Stop hook input from Claude Code.
- * @param {{freshIds: Set<string>, foundHumanPrompt: boolean} | null} scan
- *   Background task ids launched since the user's last message (from the
- *   transcript). null when the transcript could not be read.
+ * @param {{freshIds: Set<string>, foundHumanPrompt: boolean, turnStart?: 'human'|'wake'|null} | null} scan
+ *   Background task ids launched since the user's last message, and what
+ *   started this turn (from the transcript). null when it could not be read.
  * @returns {StopDecision}
  */
 function decideStop(payload, scan) {
@@ -113,11 +113,17 @@ function decideStop(payload, scan) {
   // only a readable transcript with that message found can prove.
   const trusted = scan !== null && scan.foundHumanPrompt;
   const isFresh = (/** @type {BackgroundTask} */ t) => trusted && typeof t.id === 'string' && scan.freshIds.has(t.id);
-  // Agents hold the notification back unless the transcript proves they come
-  // from an EARLIER request (then a hung one cannot mute the chat for good).
+  // A turn the chat started itself (an agent reported back, another session,
+  // a schedule) is not an answer the user is waiting for: while any agent
+  // runs, the chat will wake again, so it is still working.
+  const wokeItself = scan?.turnStart === 'wake';
+  // In a turn the user started, agents hold the notification back unless the
+  // transcript proves they come from an EARLIER request (then a hung one
+  // cannot mute the user's new questions for good).
+  const holdsBack = (/** @type {BackgroundTask} */ t) => wokeItself || !trusted || isFresh(t);
   const agentLike = inFlight.filter((t) => !isShellLike(t));
-  const agents = agentLike.filter((t) => !trusted || isFresh(t));
-  const oldAgents = agentLike.filter((t) => trusted && !isFresh(t));
+  const agents = agentLike.filter(holdsBack);
+  const oldAgents = agentLike.filter((t) => !holdsBack(t));
   // Shells hold it back only when proven to be for the current request, so an
   // unexpected transcript can never mute a chat behind a dev server.
   const shells = inFlight.filter(isShellLike);
@@ -184,6 +190,22 @@ function isHumanPrompt(o) {
 }
 
 /**
+ * Who started a turn, from its first prompt entry: the user ('human'), or the
+ * chat itself ('wake': a background task reporting back, another session, a
+ * schedule). null for entries that start no turn (tool results, meta lines).
+ * @param {any} o
+ * @returns {'human'|'wake'|null}
+ */
+function promptKind(o) {
+  if (isHumanPrompt(o)) return 'human';
+  if (!o || o.type !== 'user' || o.isSidechain || o.isMeta || o.isCompactSummary || o.toolUseResult) return null;
+  const content = o.message?.content;
+  if (typeof content === 'string') return 'wake';
+  if (Array.isArray(content) && !content.some((b) => b && b.type === 'tool_result')) return 'wake';
+  return null;
+}
+
+/**
  * Task ids a main-thread tool result mentions: Bash run_in_background
  * (backgroundTaskId), async Agent (agentId), Monitor ({taskId, timeoutMs,
  * persistent} — no status field), workflows (taskId). Only ids that also show
@@ -199,7 +221,7 @@ function launchedTaskIds(o) {
 }
 
 /**
- * @typedef {{freshIds: Set<string>, foundHumanPrompt: boolean, customTitle: string|null, aiTitle: string|null, lastPrompt: string|null, bytesScanned: number, linesAfterAiTitle: number, outOfTime: boolean}} TranscriptScan
+ * @typedef {{freshIds: Set<string>, foundHumanPrompt: boolean, turnStart: 'human'|'wake'|null, customTitle: string|null, aiTitle: string|null, lastPrompt: string|null, bytesScanned: number, linesAfterAiTitle: number, outOfTime: boolean}} TranscriptScan
  */
 
 /**
@@ -212,7 +234,8 @@ const CUSTOM_TITLE_LOOKBEHIND_LINES = 40;
 
 /**
  * @param {string} file
- * @param {{chunkBytes?: number, maxBytes?: number, titleMaxBytes?: number, timeBudgetMs?: number}} [opts]
+ * @param {{promptId?: string, chunkBytes?: number, maxBytes?: number, titleMaxBytes?: number, timeBudgetMs?: number}} [opts]
+ *   promptId: the Stop payload's prompt_id; finds what started this turn.
  * @returns {TranscriptScan}
  */
 function scanTranscript(file, opts = {}) {
@@ -221,7 +244,7 @@ function scanTranscript(file, opts = {}) {
   const titleMaxBytes = opts.titleMaxBytes ?? TITLE_SCAN_MAX_BYTES;
   const deadline = Date.now() + (opts.timeBudgetMs ?? SCAN_TIME_BUDGET_MS);
   /** @type {TranscriptScan} */
-  const result = { freshIds: new Set(), foundHumanPrompt: false, customTitle: null, aiTitle: null, lastPrompt: null, bytesScanned: 0, linesAfterAiTitle: 0, outOfTime: false };
+  const result = { freshIds: new Set(), foundHumanPrompt: false, turnStart: null, customTitle: null, aiTitle: null, lastPrompt: null, bytesScanned: 0, linesAfterAiTitle: 0, outOfTime: false };
   const fd = fs.openSync(file, 'r');
   try {
     let pos = fs.fstatSync(fd).size;
@@ -258,7 +281,7 @@ function scanTranscript(file, opts = {}) {
       }
       const lines = buf.subarray(start).toString('utf8').split('\n');
       for (let i = lines.length - 1; i >= 0; i--) {
-        visitLine(lines[i], result);
+        visitLine(lines[i], result, opts.promptId);
         if (!wantMore()) break;
       }
     }
@@ -268,8 +291,8 @@ function scanTranscript(file, opts = {}) {
   return result;
 }
 
-/** @param {string} line @param {TranscriptScan} result */
-function visitLine(line, result) {
+/** @param {string} line @param {TranscriptScan} result @param {string} [promptId] */
+function visitLine(line, result, promptId) {
   if (line.length < 2) return;
   if (result.aiTitle !== null) result.linesAfterAiTitle++;
   const maybeTitle = line.includes('"custom-title"') || line.includes('"ai-title"') || line.includes('"last-prompt"');
@@ -285,7 +308,14 @@ function visitLine(line, result) {
     else if (o.type === 'last-prompt' && result.lastPrompt === null && typeof o.lastPrompt === 'string' && o.lastPrompt.trim()) result.lastPrompt = o.lastPrompt.trim();
   }
   if (maybeLaunch) for (const id of launchedTaskIds(o)) result.freshIds.add(id);
-  if (maybePrompt && isHumanPrompt(o)) result.foundHumanPrompt = true;
+  if (!maybePrompt) return;
+  // The current turn's prompt is at or after the user's last message, so it
+  // is always reached before the scan stops looking for prompts.
+  if (promptId && o.promptId === promptId) {
+    const kind = promptKind(o);
+    if (kind === 'human' || (kind === 'wake' && result.turnStart === null)) result.turnStart = kind;
+  }
+  if (isHumanPrompt(o)) result.foundHumanPrompt = true;
 }
 
 /**
@@ -529,7 +559,8 @@ function buildEvent(hook, payload) {
   let scan = null;
   let scanError = null;
   if (transcriptPath) {
-    try { scan = scanTranscript(transcriptPath); } catch (e) { scanError = String(/** @type {any} */ (e)?.message ?? e); }
+    const promptId = typeof payload?.prompt_id === 'string' && payload.prompt_id ? payload.prompt_id : undefined;
+    try { scan = scanTranscript(transcriptPath, { promptId }); } catch (e) { scanError = String(/** @type {any} */ (e)?.message ?? e); }
   }
   const cwd = typeof payload?.cwd === 'string' ? payload.cwd : '';
   const common = {
@@ -642,6 +673,7 @@ async function runHook(hook, opts = {}) {
         oldShells: decision.oldShells.length,
         tasks: (Array.isArray(payload.background_tasks) ? payload.background_tasks : []).map((t) => `${t?.type}:${t?.status}`),
         promptFound: scan ? scan.foundHumanPrompt : null,
+        turn: scan ? scan.turnStart : null,
         scannedKB: scan ? Math.round(scan.bytesScanned / 1024) : null,
         ...(scan?.outOfTime ? { scanOutOfTime: true } : {}),
       } : {}),
@@ -662,6 +694,7 @@ module.exports = {
   appendLog,
   decideStop,
   isHumanPrompt,
+  promptKind,
   launchedTaskIds,
   scanTranscript,
   chatTitle,

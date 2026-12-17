@@ -1,5 +1,25 @@
 # Changelog
 
+## [99.1.2] - 2026-12-18
+
+### Fixed
+
+- **"Finished" each time an older agent reported back.** If you sent a new message while a
+  chat's agents were running, those agents counted as "from an earlier request" and stopped
+  holding the notification back. Each one that later reported back woke the chat, and each
+  wake-up rang "finished (2 agents from an earlier request still running)". Seen live on
+  2026-12-18: one chat rang 3 times in 8 minutes. The hook now reads who started the turn
+  (from the `Stop` input's `prompt_id`). A turn the chat started itself waits for every
+  running agent. A turn you started still rings when Claude has answered you, and names the
+  older agents.
+- Replay over 296 real transcripts (6,011 turn ends): 47 fewer false rings than 99.1.1, and
+  no turn end where you typed next goes quiet. The replay now counts a task as running only
+  when the transcript shows it launched before and reported back after the turn end. The
+  earlier replay counted tasks whose end was never recorded as running for days. It
+  separated neither "from an earlier request" nor who started the turn, which is how this
+  case was missed.
+- The hook log has a `turn` field (`human` / `wake`).
+
 ## [99.1.1] - 2026-12-18
 
 ### Fixed

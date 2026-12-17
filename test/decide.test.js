@@ -140,3 +140,38 @@ test('permission events carry the tool name', () => {
   assert.equal(event.kind, 'permission');
   assert.equal(event.tool, 'Bash');
 });
+
+// --- What started the turn (prompt_id -> its first transcript entry) -------
+// Seen live on 2026-12-18 in a real chat: agents from an EARLIER request
+// finished one by one; each woke the chat, and each wake-up rang "finished"
+// although agents were still running. A turn the chat started itself is not
+// an answer the user is waiting for.
+
+const oldAgents = [
+  { id: 'old1', type: 'subagent', status: 'running' },
+  { id: 'old2', type: 'subagent', status: 'running' },
+];
+
+test('a turn the chat started itself (an agent reported back) waits for every agent, even from an earlier request', () => {
+  const d = core.decideStop({ background_tasks: oldAgents }, { ...trusted('other'), turnStart: 'wake' });
+  assert.equal(d.verdict, 'working');
+  assert.equal(d.agents.length, 2);
+  assert.equal(d.oldAgents.length, 0);
+  assert.match(d.reason, /2 background agents still running/);
+});
+
+test('a turn the user started rings when answered, noting agents from an earlier request', () => {
+  const d = core.decideStop({ background_tasks: oldAgents }, { ...trusted('other'), turnStart: 'human' });
+  assert.equal(d.verdict, 'finished');
+  assert.match(d.reason, /2 agents from an earlier request still running/);
+});
+
+test('a turn the chat started itself still rings past an old dev server', () => {
+  const d = core.decideStop({ background_tasks: [{ id: 'dev', type: 'shell', status: 'running', command: 'npm run dev' }] }, { ...trusted('other'), turnStart: 'wake' });
+  assert.equal(d.verdict, 'finished');
+});
+
+test('a wake-up turn proven by the transcript holds agents back even when the user\'s prompt was not found', () => {
+  const d = core.decideStop({ background_tasks: oldAgents }, { freshIds: new Set(), foundHumanPrompt: false, turnStart: 'wake' });
+  assert.equal(d.verdict, 'working');
+});

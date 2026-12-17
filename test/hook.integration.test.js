@@ -164,6 +164,40 @@ test('no extension (terminal use): plays only for real finishes', () => {
   assert.equal(actions[1], 'terminal fallback (dry run: sound=true popup=true)');
 });
 
+test('seen live: agents from an earlier request reporting back one by one ring only when the last is done', () => {
+  // The user asked for research (3 agents), then asked "how is it going?".
+  // That answer rings. Then each agent's report wakes the chat: the old
+  // version rang every time ("finished (2 agents from earlier still running)").
+  const { dir } = hooksRoot();
+  const t = path.join(dir, 'chat.jsonl');
+  const line = (o) => fs.appendFileSync(t, `${JSON.stringify(o)}\n`);
+  const humanSays = (text, promptId) => line({ type: 'user', isSidechain: false, promptId, origin: { kind: 'human' }, turnOrigin: 'human', message: { role: 'user', content: text } });
+  const agentReports = (id, promptId) => line({ type: 'user', isSidechain: false, promptId, origin: { kind: 'task-notification' }, turnOrigin: 'task_notification', promptSource: 'system', message: { role: 'user', content: `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n</task-notification>` } });
+  const agent = (id) => ({ id, type: 'subagent', status: 'running', description: `research ${id}` });
+  const stop = (promptId, tasks) => runHook(dir, 'stop', { session_id: 'CLAUDE-TEST-DELETE-ME', transcript_path: t, cwd: 'C:\\proj', hook_event_name: 'Stop', stop_hook_active: false, prompt_id: promptId, background_tasks: tasks, session_crons: [] });
+
+  humanSays('research three libraries with 3 agents', 'p1');
+  for (const id of ['a1', 'a2', 'a3']) line({ type: 'user', isSidechain: false, promptId: 'p1', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'launched' }] }, toolUseResult: { isAsync: true, status: 'async_launched', agentId: id } });
+  stop('p1', [agent('a1'), agent('a2'), agent('a3')]);
+  humanSays('how is it going?', 'p2');
+  stop('p2', [agent('a1'), agent('a2'), agent('a3')]);
+  agentReports('a1', 'p3');
+  stop('p3', [agent('a2'), agent('a3')]);
+  agentReports('a2', 'p4');
+  stop('p4', [agent('a3')]);
+  agentReports('a3', 'p5');
+  stop('p5', []);
+
+  const rang = 'terminal fallback (dry run: sound=true popup=true)';
+  assert.deepEqual(logLines(dir).map((l) => [l.kind, l.action]), [
+    ['working', 'held back'],
+    ['finished', rang], // the answer to "how is it going?"
+    ['working', 'held back'], // agent 1 of 3 reported: was a ring
+    ['working', 'held back'], // agent 2 of 3 reported: was a ring
+    ['finished', rang], // all done
+  ]);
+});
+
 test('a stale window marker (crashed VS Code, PID reused) does not silence notifications', () => {
   const { dir } = hooksRoot();
   liveMarker(dir, 10 * 60 * 1000);

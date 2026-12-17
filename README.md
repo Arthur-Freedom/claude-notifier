@@ -21,6 +21,8 @@ finished.
 | Situation when a chat's turn ends | Original | Now |
 |---|---|---|
 | A background agent / workflow is still running | 🎺 "finished" | nothing; status bar shows `Claude · 1 working` |
+| One of several agents reported back (the chat woke itself), others still running, even agents from an earlier message | 🎺 "finished" | nothing |
+| You asked something new while agents from an earlier message run, and Claude answered | 🎺 | 🎺 **Claude finished: \<chat name\>** (2 background agents from earlier still running) |
 | A background shell or monitor **started for your current request** is still running (tests, builds) | 🎺 "finished" | nothing |
 | Only shells left over from an **earlier** request are running (dev server, long job) | 🎺 | 🎺 **Claude finished: \<chat name\>** (1 background shell from earlier still running) |
 | Nothing is running | 🎺 | 🎺 **Claude finished: \<chat name\>** · **Open chat** |
@@ -48,11 +50,16 @@ scheduled prompts and messages from other sessions do not count as prompts. It c
 ids of background work launched since then, including Bash `run_in_background`, async
 agents, workflows and Monitor.
 
+**Who started the turn** comes from the `Stop` input's `prompt_id`: every transcript entry
+carries the id of its turn, and the turn's first prompt entry shows whether you typed it or
+the chat woke itself (a background task reporting back, another session, a schedule).
+
 1. A running **agent-like** task means **still working**. That covers anything that is not a
    shell or monitor: `subagent`, `workflow`, `teammate`, `cloud session`, `MCP task`, or
-   a type added later. It will wake the chat when it ends. The one exception: an agent the
-   transcript proves comes from an earlier request does not hold back the notification, so
-   a hung agent cannot mute the chat for good.
+   a type added later. It will wake the chat when it ends. One exception: in a turn **you**
+   started, an agent the transcript proves comes from an earlier request does not hold back
+   the notification. Claude has answered your new message, and a hung agent cannot mute your
+   questions for good. In a turn the chat started itself, every running agent holds it back.
 2. A running **shell or monitor** launched for your current request means **still working**.
 3. Otherwise the chat is **finished**, and leftovers are named in the message.
 
@@ -71,21 +78,26 @@ Unknowns lean towards notifying, so the fix can never make a chat go quiet:
   VS Code extension) launched one background shell and one agent. The `Stop` hook fired three
   times: `[shell, subagent]` → `[shell]` → `[]`. The original rang three times; this rings once.
   Those payloads and that transcript are the fixtures in `test/fixtures/`.
-- **Real history.** `scripts/replay-transcripts.js` replayed 834 turn ends from 13 of the
-  owner's transcripts (Dec 2026):
+- **Real history.** `scripts/replay-rules.js` replays real transcripts and scores each rule at
+  every main-thread turn end against what came next. A background task counts as running at a
+  turn end only if the transcript shows it launched before and reported back after. Tasks
+  whose end was never recorded would otherwise look like they ran for days. The owner's
+  296 transcripts from December 2026 have 6,011 turn ends, 5,492 of them followed by a prompt:
 
-  | Running when the turn ended | Chat woke itself next (so "finished" was false) | Human typed next |
-  |---|---|---|
-  | background agents | 79 | 2 |
-  | shells started for the current request | 390 | 54 (median 48 min later) |
-  | only shells from earlier requests | 86 | 74 |
-  | nothing | 17 | 103 |
+  | Rule | Rang, then the chat woke itself (false) | Rang, then you typed | Quiet, then you typed |
+  |---|---|---|---|
+  | original: ring at every turn end | 1,430 | 4,062 | 0 |
+  | 99.1.0 to 99.1.1: work started for your current message holds it back | 366 | 3,731 | 331 |
+  | 99.1.2: also, a turn the chat started itself waits for every agent | **319** | 3,731 | 331 |
 
-  Background shells here run a median of 7 minutes (p90 36 min), so a "wait N seconds" timer
-  cannot work. The rule above removes the false alarms of the first two rows (469 of 572). It
-  keeps notifying for leftovers, so a dev server cannot mute a chat forever. In the 56 cases
-  where the human typed while that work was still running, there is now no "finished". That
-  is correct, because the chat was still waiting on its own work.
+  The 99.1.2 change alters 47 turn ends. In all 47 the chat woke itself next, never you. It
+  was found live: a chat's agents from an earlier message reported back one by one, and each
+  report rang. Most of the remaining 319 are answers to a message you had just typed while
+  older work ran, loop ticks, and monitor events. In the 331 quiet cases you typed while the
+  chat was still waiting on work it had started for you.
+
+  Agents ran a median of 12 minutes (p90 41) and background shells 5 minutes (p90 25), so a
+  "wait N seconds" timer cannot work.
 
 ## Files
 
@@ -96,9 +108,10 @@ src/extension.js       VS Code: watches events, shows notifications, status bar,
 src/router.js          pure: which window speaks, per-chat state, message wording
 src/install.js         copies hooks, registers them in ~/.claude/settings.json, legacy forwarders
 src/uninstall.js       vscode:uninstall: removes hooks and files
-test/                  node:test suites (86 tests), incl. real-payload fixtures
+test/                  node:test suites (97 tests), incl. real-payload fixtures
 scripts/package.mjs    tests, then build the .vsix (`--install` installs it)
-scripts/replay-transcripts.js   the evidence replay above
+scripts/replay-rules.js        the evidence replay above
+scripts/screenshots.js         screenshots in a headless, isolated VS Code (setup in its header)
 ```
 
 At runtime (all under `~/.claude/hooks/`):

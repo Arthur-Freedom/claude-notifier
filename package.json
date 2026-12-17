@@ -2,7 +2,7 @@
   "name": "claude-notifier",
   "displayName": "Claude Notifier",
   "description": "Rings when a Claude Code chat has really finished (not when one of its background agents does), names the chat, and opens it in one click.",
-  "version": "99.1.1",
+  "version": "99.1.2",
   "icon": "media/icon.png",
   "publisher": "SingularityInc",
   "license": "GPL-3.0",

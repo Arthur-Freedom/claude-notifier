@@ -181,3 +181,27 @@ test('unknown future prompt origins count as human (ring rather than go quiet)',
   assert.equal(core.isHumanPrompt({ type: 'user', promptSource: 'system', message: { content: 'automated' } }), false);
   assert.equal(core.isHumanPrompt({ type: 'user', origin: { kind: 'human' }, message: { content: '<task-notification>\n<task-id>x</task-id>' } }), false);
 });
+
+test('what started the current turn: found from the Stop payload\'s prompt_id', () => {
+  const file = writeTranscript([
+    human('research three libraries', { promptId: 'p1' }),
+    { ...agentLaunch('a1'), promptId: 'p1' },
+    { ...agentLaunch('a2'), promptId: 'p1' },
+    human('how is it going?', { promptId: 'p2' }),
+    assistant('two agents still running'),
+    { ...wake('a1'), promptId: 'p3' },
+    // tool results carry their turn's prompt id too; they do not start it
+    { ...shellLaunch('b9'), promptId: 'p3' },
+    assistant('agent 1 reported'),
+  ]);
+  assert.equal(core.scanTranscript(file, { promptId: 'p3' }).turnStart, 'wake');
+  assert.equal(core.scanTranscript(file, { promptId: 'p2' }).turnStart, 'human');
+  assert.equal(core.scanTranscript(file, { promptId: 'nope' }).turnStart, null);
+  assert.equal(core.scanTranscript(file).turnStart, null);
+});
+
+test('real transcript: each real Stop\'s prompt_id finds what started its turn', () => {
+  const stops = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'probe-stop-payloads.json'), 'utf8'));
+  const starts = stops.map((p) => core.scanTranscript(realTranscript, { promptId: p.prompt_id }).turnStart);
+  assert.deepEqual(starts, ['human', 'wake', 'wake']);
+});

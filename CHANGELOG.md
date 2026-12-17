@@ -1,5 +1,21 @@
 # Changelog
 
+## [99.1.3] - 2026-12-18
+
+### Fixed
+
+- **Who started a turn** is now read from the turn's first entry. Two gaps showed up in the
+  live log and in 296 real transcripts:
+  - Turns started by another session, a cross-session idle notice or a schedule begin with
+    a *meta* entry. Those were not recognised as the chat waking itself, so agents from an
+    earlier message did not hold back the ring.
+  - Lines later in a turn can look like something you typed: `/model` and its output,
+    "[Request interrupted by user]", text injected by tools. The first such line the scan
+    met decided the turn, and it also moved the "your last message" boundary. Output of
+    local commands and interruptions are now never a prompt.
+- On 800 real turns, cut where their `Stop` fires: 793 right, 7 unknown (falls back safely),
+  0 wrong. Before: 775 / 24 / 1. The scan still takes 9 to 109 ms on 100 to 183 MB transcripts.
+
 ## [99.1.2] - 2026-12-18
 
 ### Fixed

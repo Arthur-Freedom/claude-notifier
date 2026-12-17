@@ -205,3 +205,67 @@ test('real transcript: each real Stop\'s prompt_id finds what started its turn',
   const starts = stops.map((p) => core.scanTranscript(realTranscript, { promptId: p.prompt_id }).turnStart);
   assert.deepEqual(starts, ['human', 'wake', 'wake']);
 });
+
+// --- Turn starts, from real entry shapes (296 transcripts, Dec 2026) --------
+// A turn is classified by its FIRST entry (all entries of a turn share its
+// promptId). Later entries can look human without being a request: /model and
+// its output, "[Request interrupted by user]", content injected by tools.
+
+const peerMeta = (promptId) => ({ type: 'user', isSidechain: false, isMeta: true, promptId, origin: { kind: 'peer' }, turnOrigin: 'peer', promptSource: 'system', message: { role: 'user', content: 'Another Claude session sent a message: <cross-session-message>…</cross-session-message>' } });
+const idleNotice = (promptId) => ({ type: 'user', isSidechain: false, isMeta: true, promptId, turnOrigin: 'system', promptSource: 'system', message: { role: 'user', content: '[Cross-session idle notice] "Other chat" is idle now' } });
+const injectedHumanLooking = (promptId) => ({ type: 'user', isSidechain: false, promptId, turnOrigin: 'human', message: { role: 'user', content: '<artifact-content-authored-by-others/> The summary below…' } });
+const slashModel = (promptId) => ({ type: 'user', isSidechain: false, promptId, message: { role: 'user', content: '<command-name>/model</command-name>\n<command-message>model</command-message>' } });
+const modelStdout = (promptId) => ({ type: 'user', isSidechain: false, promptId, message: { role: 'user', content: '<local-command-stdout>Set model to claude-opus</local-command-stdout>' } });
+const interrupted = (promptId) => ({ type: 'user', isSidechain: false, promptId, message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] } });
+
+test('a message from another session (meta entry) starts a wake-up turn', () => {
+  const file = writeTranscript([
+    human('research with agents', { promptId: 'p1' }), { ...agentLaunch('a1'), promptId: 'p1' },
+    peerMeta('p2'), injectedHumanLooking('p2'), assistant('ok'),
+  ]);
+  const s = core.scanTranscript(file, { promptId: 'p2' });
+  assert.equal(s.turnStart, 'wake');
+  assert.deepEqual([...s.freshIds], ['a1'], 'the request boundary is the real prompt p1, not the injected line');
+});
+
+test('a cross-session idle notice starts a wake-up turn', () => {
+  const file = writeTranscript([human('go', { promptId: 'p1' }), idleNotice('p2'), assistant('noted')]);
+  assert.equal(core.scanTranscript(file, { promptId: 'p2' }).turnStart, 'wake');
+});
+
+test('human-looking lines inside a wake-up turn do not make it a human turn', () => {
+  for (const extra of [injectedHumanLooking, slashModel, modelStdout, interrupted]) {
+    const file = writeTranscript([
+      human('research with agents', { promptId: 'p1' }), { ...agentLaunch('a1'), promptId: 'p1' },
+      { ...wake('a0'), promptId: 'p2' }, extra('p2'), assistant('agent 0 reported'),
+    ]);
+    const s = core.scanTranscript(file, { promptId: 'p2' });
+    assert.equal(s.turnStart, 'wake', extra.name);
+    assert.deepEqual([...s.freshIds], ['a1'], `${extra.name}: boundary stays at p1`);
+  }
+});
+
+test('a pasted image (meta line first) still starts a human turn', () => {
+  const file = writeTranscript([
+    human('earlier', { promptId: 'p1' }), { ...agentLaunch('old'), promptId: 'p1' },
+    { type: 'user', isSidechain: false, isMeta: true, promptId: 'p2', message: { role: 'user', content: [{ type: 'text', text: '[Image: source: C:\\x.png]' }] } },
+    human('what is in this picture?', { promptId: 'p2' }), { ...agentLaunch('new'), promptId: 'p2' },
+  ]);
+  const s = core.scanTranscript(file, { promptId: 'p2' });
+  assert.equal(s.turnStart, 'human');
+  assert.deepEqual([...s.freshIds], ['new']);
+});
+
+test('tool output, /model output and interruptions are never a prompt', () => {
+  assert.equal(core.isHumanPrompt(modelStdout('x')), false);
+  assert.equal(core.isHumanPrompt(interrupted('x')), false);
+  assert.equal(core.isHumanPrompt({ type: 'user', message: { content: '[Request interrupted by user for tool use]' } }), false);
+});
+
+test('transcripts without prompt ids (older Claude Code) keep the per-line rule', () => {
+  const file = writeTranscript([human('one'), shellLaunch('old'), human('two'), shellLaunch('new')]);
+  const s = core.scanTranscript(file, { promptId: 'whatever' });
+  assert.deepEqual([...s.freshIds], ['new']);
+  assert.equal(s.foundHumanPrompt, true);
+  assert.equal(s.turnStart, null);
+});

@@ -164,6 +164,34 @@ function plural(n, word) {
 const NON_HUMAN_ORIGIN_KINDS = new Set(['task-notification', 'peer', 'scheduled', 'cron', 'system', 'hook', 'wakeup', 'loop']);
 const NON_HUMAN_TURN_ORIGINS = new Set(['task_notification', 'task-notification', 'peer', 'scheduled', 'cron', 'system', 'hook', 'wakeup', 'loop']);
 
+/** Lines that are never a request, even with nothing marking them non-human. */
+const NOT_A_PROMPT = /^(<local-command-(stdout|stderr)>|\[Request interrupted by user)/;
+
+/**
+ * The text of a user entry that is not a tool result; null otherwise.
+ * @param {any} o
+ * @returns {string|null}
+ */
+function entryText(o) {
+  const content = o?.message?.content;
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content) || content.some((b) => b && b.type === 'tool_result')) return null;
+  return content.filter((b) => b && b.type === 'text').map((b) => String(b.text ?? '')).join('\n');
+}
+
+/**
+ * Does this entry say it did not come from the human (a background task
+ * reporting back, another session, a schedule, the harness)?
+ * @param {any} o @param {string} text
+ */
+function hasNonHumanMark(o, text) {
+  if (text.trimStart().startsWith('<task-notification>')) return true;
+  const originKind = o.origin?.kind;
+  if (typeof originKind === 'string' && NON_HUMAN_ORIGIN_KINDS.has(originKind)) return true;
+  if (typeof o.turnOrigin === 'string' && NON_HUMAN_TURN_ORIGINS.has(o.turnOrigin)) return true;
+  return o.promptSource === 'system';
+}
+
 /**
  * Is this transcript entry a message the human typed (as opposed to a tool
  * result, a background-task wake-up, a scheduled prompt or a meta entry)?
@@ -171,38 +199,25 @@ const NON_HUMAN_TURN_ORIGINS = new Set(['task_notification', 'task-notification'
  */
 function isHumanPrompt(o) {
   if (!o || o.type !== 'user' || o.isSidechain || o.isMeta || o.isCompactSummary || o.toolUseResult) return false;
-  const content = o.message?.content;
-  let text;
-  if (typeof content === 'string') {
-    text = content;
-  } else if (Array.isArray(content)) {
-    if (content.some((b) => b && b.type === 'tool_result')) return false;
-    text = content.filter((b) => b && b.type === 'text').map((b) => String(b.text ?? '')).join('\n');
-  } else {
-    return false;
-  }
-  if (text.trimStart().startsWith('<task-notification>')) return false;
-  const originKind = o.origin?.kind;
-  if (typeof originKind === 'string' && NON_HUMAN_ORIGIN_KINDS.has(originKind)) return false;
-  if (typeof o.turnOrigin === 'string' && NON_HUMAN_TURN_ORIGINS.has(o.turnOrigin)) return false;
-  if (o.promptSource === 'system') return false;
-  return true;
+  const text = entryText(o);
+  if (text === null || hasNonHumanMark(o, text)) return false;
+  return !NOT_A_PROMPT.test(text.trimStart());
 }
 
 /**
- * Who started a turn, from its first prompt entry: the user ('human'), or the
- * chat itself ('wake': a background task reporting back, another session, a
- * schedule). null for entries that start no turn (tool results, meta lines).
+ * What a turn-starting entry says about who started the turn: the user
+ * ('human'), or the chat itself ('wake': a background task reporting back,
+ * another session, a schedule; these may be meta entries). null for entries
+ * that say neither (tool results, local-command lines, plain meta lines).
  * @param {any} o
  * @returns {'human'|'wake'|null}
  */
 function promptKind(o) {
-  if (isHumanPrompt(o)) return 'human';
-  if (!o || o.type !== 'user' || o.isSidechain || o.isMeta || o.isCompactSummary || o.toolUseResult) return null;
-  const content = o.message?.content;
-  if (typeof content === 'string') return 'wake';
-  if (Array.isArray(content) && !content.some((b) => b && b.type === 'tool_result')) return 'wake';
-  return null;
+  if (!o || o.type !== 'user' || o.isSidechain || o.isCompactSummary || o.toolUseResult) return null;
+  const text = entryText(o);
+  if (text === null) return null;
+  if (hasNonHumanMark(o, text)) return 'wake';
+  return isHumanPrompt(o) ? 'human' : null;
 }
 
 /**
@@ -221,7 +236,15 @@ function launchedTaskIds(o) {
 }
 
 /**
- * @typedef {{freshIds: Set<string>, foundHumanPrompt: boolean, turnStart: 'human'|'wake'|null, customTitle: string|null, aiTitle: string|null, lastPrompt: string|null, bytesScanned: number, linesAfterAiTitle: number, outOfTime: boolean}} TranscriptScan
+ * @typedef {{freshIds: Set<string>, foundHumanPrompt: boolean, turnStart: 'human'|'wake'|null, customTitle: string|null, aiTitle: string|null, lastPrompt: string|null, bytesScanned: number, linesAfterAiTitle: number, outOfTime: boolean, group: {id: string, kind: 'human'|'wake'|null}|null}} TranscriptScan
+ *
+ * Turns: every entry of a turn carries the turn's promptId, and the turn's
+ * FIRST entry says who started it. Read backwards, a turn is complete when an
+ * entry of an earlier turn shows up; only then is it classified (`group`).
+ * Later entries of a turn can look human without being a request (/model and
+ * its output, "[Request interrupted by user]", text injected by tools), so
+ * they never decide. Entries without a promptId (older Claude Code) fall back
+ * to judging each prompt line on its own.
  */
 
 /**
@@ -244,7 +267,7 @@ function scanTranscript(file, opts = {}) {
   const titleMaxBytes = opts.titleMaxBytes ?? TITLE_SCAN_MAX_BYTES;
   const deadline = Date.now() + (opts.timeBudgetMs ?? SCAN_TIME_BUDGET_MS);
   /** @type {TranscriptScan} */
-  const result = { freshIds: new Set(), foundHumanPrompt: false, turnStart: null, customTitle: null, aiTitle: null, lastPrompt: null, bytesScanned: 0, linesAfterAiTitle: 0, outOfTime: false };
+  const result = { freshIds: new Set(), foundHumanPrompt: false, turnStart: null, customTitle: null, aiTitle: null, lastPrompt: null, bytesScanned: 0, linesAfterAiTitle: 0, outOfTime: false, group: null };
   const fd = fs.openSync(file, 'r');
   try {
     let pos = fs.fstatSync(fd).size;
@@ -285,10 +308,24 @@ function scanTranscript(file, opts = {}) {
         if (!wantMore()) break;
       }
     }
+    // At the start of the file the earliest turn is complete too.
+    if (pos === 0 && result.group && !result.foundHumanPrompt) closeTurn(result, opts.promptId);
   } finally {
     fs.closeSync(fd);
   }
   return result;
+}
+
+/**
+ * The turn being read is complete: classify it by its first entry.
+ * @param {TranscriptScan} result @param {string} [promptId]
+ */
+function closeTurn(result, promptId) {
+  const g = result.group;
+  result.group = null;
+  if (!g) return;
+  if (promptId && g.id === promptId) result.turnStart = g.kind;
+  if (g.kind === 'human') result.foundHumanPrompt = true;
 }
 
 /** @param {string} line @param {TranscriptScan} result @param {string} [promptId] */
@@ -307,15 +344,25 @@ function visitLine(line, result, promptId) {
     else if (o.type === 'ai-title' && result.aiTitle === null && typeof o.aiTitle === 'string' && o.aiTitle.trim()) result.aiTitle = o.aiTitle.trim();
     else if (o.type === 'last-prompt' && result.lastPrompt === null && typeof o.lastPrompt === 'string' && o.lastPrompt.trim()) result.lastPrompt = o.lastPrompt.trim();
   }
-  if (maybeLaunch) for (const id of launchedTaskIds(o)) result.freshIds.add(id);
-  if (!maybePrompt) return;
-  // The current turn's prompt is at or after the user's last message, so it
-  // is always reached before the scan stops looking for prompts.
-  if (promptId && o.promptId === promptId) {
-    const kind = promptKind(o);
-    if (kind === 'human' || (kind === 'wake' && result.turnStart === null)) result.turnStart = kind;
+  if (!maybeLaunch && !maybePrompt) return;
+  if (o.type !== 'user' || o.isSidechain) return;
+  const id = typeof o.promptId === 'string' && o.promptId ? o.promptId : null;
+  if (result.group && id !== result.group.id) {
+    // This entry is from an earlier turn: the one read so far is complete.
+    closeTurn(result, promptId);
+    if (result.foundHumanPrompt) return; // the user's last message was its start
   }
-  if (isHumanPrompt(o)) result.foundHumanPrompt = true;
+  if (id && !result.group) result.group = { id, kind: null };
+  if (maybeLaunch) for (const taskId of launchedTaskIds(o)) result.freshIds.add(taskId);
+  if (!maybePrompt) return;
+  const kind = promptKind(o);
+  if (id) {
+    // Read backwards, the last entry seen that says who started the turn is
+    // the turn's earliest one.
+    if (kind && result.group) result.group.kind = kind;
+  } else if (kind === 'human') {
+    result.foundHumanPrompt = true;
+  }
 }
 
 /**

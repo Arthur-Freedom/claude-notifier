@@ -50,9 +50,15 @@ scheduled prompts and messages from other sessions do not count as prompts. It c
 ids of background work launched since then, including Bash `run_in_background`, async
 agents, workflows and Monitor.
 
-**Who started the turn** comes from the `Stop` input's `prompt_id`: every transcript entry
-carries the id of its turn, and the turn's first prompt entry shows whether you typed it or
-the chat woke itself (a background task reporting back, another session, a schedule).
+**Who started the turn** comes from the `Stop` input's `prompt_id`. Every transcript entry
+carries the id of its turn, and the turn's **first** entry shows whether you typed it or the
+chat woke itself (a background task reporting back, another session, a schedule, a
+cross-session notice). Later entries of a turn can look typed without being a request:
+`/model` and its output, "[Request interrupted by user]", text injected by tools. So only the
+first entry counts, and "your last message" is the start of the last turn you started. On 800
+real turns, cut where their `Stop` fires, the scan names the starter right 793 times, says
+"unknown" 7 times, and is never wrong. Transcripts from older Claude Code without prompt ids
+fall back to judging each prompt line on its own.
 
 1. A running **agent-like** task means **still working**. That covers anything that is not a
    shell or monitor: `subagent`, `workflow`, `teammate`, `cloud session`, `MCP task`, or
@@ -68,6 +74,7 @@ Unknowns lean towards notifying, so the fix can never make a chat go quiet:
 - **Unreadable transcript, last prompt not found, or the 1.5 s scan budget runs out:** shells
   count as leftovers. Agents still hold back.
 - **Prompt origins never seen before:** count as human.
+- **Who started the turn is unknown:** as if you had (older agents only add a note).
 - **Task statuses never seen before:** count as running.
 - **Unchanged:** `stop_hook_active` is skipped, as before. Scheduled crons (`/loop`) hold
   nothing back.
@@ -108,9 +115,10 @@ src/extension.js       VS Code: watches events, shows notifications, status bar,
 src/router.js          pure: which window speaks, per-chat state, message wording
 src/install.js         copies hooks, registers them in ~/.claude/settings.json, legacy forwarders
 src/uninstall.js       vscode:uninstall: removes hooks and files
-test/                  node:test suites (97 tests), incl. real-payload fixtures
+test/                  node:test suites (103 tests), incl. real-payload fixtures
 scripts/package.mjs    tests, then build the .vsix (`--install` installs it)
 scripts/replay-rules.js        the evidence replay above
+scripts/validate-turn-starts.js  turn-start check on real transcripts (the 793 / 800 above)
 scripts/screenshots.js         screenshots in a headless, isolated VS Code (setup in its header)
 ```
 

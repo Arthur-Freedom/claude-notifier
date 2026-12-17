@@ -24,7 +24,8 @@ const HOOK_DIR = path.join(HOOKS_ROOT, 'claude-notifier');
 const SETTINGS_FILE = path.join(CLAUDE_DIR, 'settings.json');
 const OWN_MARKER = path.join(HOOK_DIR, 'active.d', String(process.pid));
 
-const HEARTBEAT_MS = 60 * 1000;
+/** Marker refresh + hook re-check. Tests shorten it via the environment. */
+const HEARTBEAT_MS = Number(process.env.CLAUDE_NOTIFIER_HEARTBEAT_MS) || 60 * 1000;
 const POLL_MS = 1500;
 /** Events older than this are dropped unshown: a late "finished" only confuses. */
 const EVENT_STALE_MS = 2 * 60 * 1000;
@@ -63,71 +64,122 @@ function log(msg) {
   output?.appendLine(`[${new Date().toISOString()}] ${msg}`);
 }
 
+/** @type {string} */
+let extensionPath = '';
+let nodeMissing = false;
+/** Last hook-setup problem shown to the user, so the heartbeat does not repeat it. */
+let lastSetupWarning = '';
+
 /** @param {vscode.ExtensionContext} context */
 function activate(context) {
+  extensionPath = context.extensionPath;
   output = vscode.window.createOutputChannel('Claude Notifier');
   context.subscriptions.push(output);
-  core = require(path.join(context.extensionPath, 'hook', 'core.js'));
-
-  setUpHooks(context);
-  syncConfig();
-  writeMarker();
-  checkNode();
+  core = require(path.join(extensionPath, 'hook', 'core.js'));
 
   router = new SessionRouter({
-    notify: showNotification,
+    notify: safeNotify,
     onChange: updateStatusBar,
     debounceMs: () => vscode.workspace.getConfiguration('claudeNotifier').get('doneDebounceMs', 2000),
   });
-
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBar.command = 'claudeNotifier.toggleSound';
   statusBar.show();
   context.subscriptions.push(statusBar);
-  updateStatusBar();
 
   context.subscriptions.push(
     vscode.commands.registerCommand('claudeNotifier.toggleSound', toggleSound),
     vscode.commands.registerCommand('claudeNotifier.showLog', showLog),
     vscode.commands.registerCommand('claudeNotifier.testNotification', testNotification),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('claudeNotifier')) syncConfig();
+      if (e.affectsConfiguration('claudeNotifier')) step('sync config', syncConfig);
     }),
-    vscode.workspace.onDidChangeWorkspaceFolders(() => writeMarker()),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => step('window marker', writeMarker)),
   );
 
-  startWatching();
-  intervals.push(setInterval(writeMarker, HEARTBEAT_MS));
-  intervals.push(setInterval(() => updateStatusBar(), HEARTBEAT_MS));
+  // Each step on its own: one failing must not stop the others, and the
+  // heartbeat retries the ones that matter.
+  intervals.push(setInterval(heartbeat, HEARTBEAT_MS));
+  step('install hooks', () => setUpHooks(false));
+  step('sync config', syncConfig);
+  step('window marker', writeMarker);
+  step('remove dead window markers', removeDeadMarkers);
+  step('watch events', startWatching);
+  checkNode();
+  updateStatusBar();
 }
 
-/** @param {vscode.ExtensionContext} context */
-function setUpHooks(context) {
+/** @param {string} what @param {() => void} fn */
+function step(what, fn) {
   try {
-    const r = install.installHooks({
-      bundledHookDir: path.join(context.extensionPath, 'hook'),
-      hookDir: HOOK_DIR,
-      hooksRoot: HOOKS_ROOT,
-      settingsFile: SETTINGS_FILE,
-    });
-    log(`hooks: copied [${r.copied.join(', ')}], forwarders [${r.forwarders.join(', ')}], settings.json ${r.settings.changed ? 'updated' : 'already right'}`);
-    if (r.settings.error) {
-      log(`settings.json: ${r.settings.error}`);
+    fn();
+  } catch (e) {
+    log(`${what} failed: ${/** @type {any} */ (e)?.stack ?? e}`);
+  }
+}
+
+/**
+ * Every minute: keep this window's marker fresh, and put the hooks back if
+ * anything took them away (an old extension window shutting down, a hand edit
+ * of settings.json). Both are idempotent and touch nothing that is right.
+ */
+function heartbeat() {
+  step('window marker', writeMarker);
+  step('re-check hooks', () => setUpHooks(true));
+  step('remove dead window markers', removeDeadMarkers);
+  updateStatusBar();
+}
+
+/** @param {boolean} periodic */
+function setUpHooks(periodic) {
+  const r = install.installHooks({
+    bundledHookDir: path.join(extensionPath, 'hook'),
+    hookDir: HOOK_DIR,
+    hooksRoot: HOOKS_ROOT,
+    settingsFile: SETTINGS_FILE,
+  });
+  const changed = r.copied.length > 0 || r.forwarders.length > 0 || r.settings.changed;
+  if (!periodic || changed) {
+    const what = `hooks: copied [${r.copied.join(', ')}], forwarders [${r.forwarders.join(', ')}], settings.json ${r.settings.changed ? 'updated' : 'already right'}`;
+    log(periodic ? `restored ${what} (something had removed them)` : what);
+    if (periodic) core.appendLog(core.pathsFor(HOOK_DIR), { source: 'extension', window: process.pid, action: `restored ${what}` });
+  }
+  if (r.settings.error) {
+    log(`settings.json: ${r.settings.error}`);
+    if (r.settings.error !== lastSetupWarning) {
+      lastSetupWarning = r.settings.error;
       vscode.window.showWarningMessage(`Claude Notifier could not register its hooks: ${r.settings.error}`);
     }
-    if (!core.legacyExtensionAlive(core.pathsFor(HOOK_DIR))) {
-      const removed = install.removeLegacyLeftovers(HOOKS_ROOT);
-      if (removed.length) log(`removed old leftovers: ${removed.join(', ')}`);
+  } else {
+    lastSetupWarning = '';
+  }
+  if (!core.legacyExtensionAlive(core.pathsFor(HOOK_DIR))) {
+    const removed = install.removeLegacyLeftovers(HOOKS_ROOT);
+    if (removed.length) log(`removed old leftovers: ${removed.join(', ')}`);
+  }
+}
+
+/** Markers of windows whose process is gone (crashes). Hung-but-alive ones stay. */
+function removeDeadMarkers() {
+  const dir = path.dirname(OWN_MARKER);
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    const pid = Number.parseInt(name, 10);
+    if (String(pid) !== name || pid === process.pid) continue;
+    try {
+      process.kill(pid, 0);
+    } catch (e) {
+      if (/** @type {any} */ (e).code === 'ESRCH') tryUnlink(path.join(dir, name));
     }
-  } catch (e) {
-    log(`hook setup failed: ${/** @type {any} */ (e)?.stack ?? e}`);
-    vscode.window.showWarningMessage(`Claude Notifier could not set up its hooks: ${e}`);
   }
 }
 
 function checkNode() {
   execFile('node', ['--version'], { timeout: 5000, windowsHide: true }, (err) => {
     if (!err) return;
+    nodeMissing = true;
+    updateStatusBar();
     log(`node not found on PATH: ${err.message}`);
     vscode.window.showWarningMessage('Claude Notifier runs its Claude Code hooks with Node.js, but "node" was not found on PATH. Install Node.js, then restart Claude Code.');
   });
@@ -199,40 +251,63 @@ function drainOnce() {
   const now = Date.now();
   const instances = core.liveExtensionMarkers(core.pathsFor(HOOK_DIR), now);
   for (const name of names.sort()) {
-    const file = path.join(dir, name);
-    if (!name.endsWith('.json')) {
-      removeIfOlderThan(file, EVENT_MAX_AGE_MS, now);
-      continue;
-    }
-    if (seen.has(name)) {
-      removeIfOlderThan(file, EVENT_MAX_AGE_MS, now);
-      continue;
-    }
-    seen.add(name);
-    let event;
     try {
-      event = JSON.parse(fs.readFileSync(file, 'utf8'));
+      handleEventFile(dir, name, now, instances);
     } catch (e) {
-      log(`unreadable event ${name}: ${e}`);
-      continue;
+      // One bad event must not stop the rest of the batch.
+      log(`event ${name} failed: ${/** @type {any} */ (e)?.stack ?? e}`);
+      audit({ action: `error handling event: ${e}` });
     }
-    const owner = chooseOwner(event.cwd ?? '', instances);
-    if (owner !== null && owner !== process.pid) continue;
-    tryUnlink(file);
-    if (now - Number(event.ts) > EVENT_STALE_MS) {
-      log(`dropped stale ${event.kind} for "${event.title}" (${Math.round((now - event.ts) / 1000)} s old)`);
-      continue;
-    }
-    log(`${event.kind}: "${event.title}" (${event.reason ?? ''})`);
-    router.handle(event);
   }
+}
+
+/**
+ * @param {string} dir @param {string} name @param {number} now
+ * @param {{pid: number, folders: string[]}[]} instances
+ */
+function handleEventFile(dir, name, now, instances) {
+  const file = path.join(dir, name);
+  if (!name.endsWith('.json') || seen.has(name)) {
+    if (removeIfOlderThan(file, EVENT_MAX_AGE_MS, now)) audit({ action: `removed unclaimed event ${name}` });
+    return;
+  }
+  seen.add(name);
+  let event;
+  try {
+    event = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    log(`unreadable event ${name}: ${e}`);
+    return;
+  }
+  const owner = chooseOwner(event.cwd ?? '', instances);
+  if (owner !== null && owner !== process.pid) return;
+  tryUnlink(file);
+  if (now - Number(event.ts) > EVENT_STALE_MS) {
+    const age = Math.round((now - Number(event.ts)) / 1000);
+    log(`dropped stale ${event.kind} for "${event.title}" (${age} s old)`);
+    audit({ kind: event.kind, title: event.title, action: `dropped: ${age} s old` });
+    return;
+  }
+  log(`${event.kind}: "${event.title}" (${event.reason ?? ''})`);
+  router.handle(event);
+}
+
+/** What the extension did, appended to the same notifier.log the hooks write. */
+function audit(entry) {
+  try {
+    core.appendLog(core.pathsFor(HOOK_DIR), { source: 'extension', window: process.pid, ...entry });
+  } catch { /* logging must never break anything */ }
 }
 
 /** @param {string} file @param {number} maxAge @param {number} now */
 function removeIfOlderThan(file, maxAge, now) {
   try {
-    if (now - fs.statSync(file).mtimeMs > maxAge) fs.unlinkSync(file);
+    if (now - fs.statSync(file).mtimeMs > maxAge) {
+      fs.unlinkSync(file);
+      return true;
+    }
   } catch { /* gone */ }
+  return false;
 }
 
 /** @param {string} file */
@@ -249,12 +324,23 @@ function isMuted() {
 }
 
 /** @param {import('./router').NotifierEvent} event */
+function safeNotify(event) {
+  try {
+    showNotification(event);
+  } catch (e) {
+    log(`showing ${event?.kind} failed: ${/** @type {any} */ (e)?.stack ?? e}`);
+    audit({ kind: event?.kind, title: event?.title, action: `error showing: ${e}` });
+  }
+}
+
+/** @param {import('./router').NotifierEvent} event */
 function showNotification(event) {
   const kind = /** @type {'finished'|'question'|'permission'} */ (event.kind);
   const spec = KIND_SETTINGS[kind];
   if (!spec) return;
   if (isMuted()) {
     log(`muted: ${event.kind} for "${event.title}"`);
+    audit({ kind, title: event.title, session: String(event.sessionId).slice(0, 8), action: 'muted' });
     return;
   }
   const cfg = vscode.workspace.getConfiguration('claudeNotifier');
@@ -267,11 +353,20 @@ function showNotification(event) {
   }
   if (level === 'sound+popup' || level === 'popup') {
     const actions = event.sessionId ? [OPEN_CHAT] : [];
-    vscode.window.showInformationMessage(message, ...actions).then((choice) => {
-      if (choice === OPEN_CHAT) openChat(event.sessionId);
-    });
+    vscode.window.showInformationMessage(message, ...actions).then(
+      (choice) => { if (choice === OPEN_CHAT) openChat(event.sessionId); },
+      (e) => log(`notification failed: ${e}`),
+    );
     if (!isRemote) showOsBalloon(heading, body);
   }
+  audit({ kind, title: event.title, session: String(event.sessionId).slice(0, 8), action: `shown (${level})` });
+}
+
+/** Run a PowerShell snippet hidden; failures go to the output channel. @param {string} what @param {string} ps */
+function powershell(what, ps) {
+  exec(`powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(ps, 'utf16le').toString('base64')}`, { timeout: 15000, windowsHide: true }, (err) => {
+    if (err) log(`${what} failed: ${err.message}`);
+  });
 }
 
 /** @param {string} sessionId */
@@ -292,10 +387,9 @@ function playLocalSound(soundName, kind) {
     return;
   }
   if (IS_WIN) {
-    const ps = `$s='${soundPath.replace(/'/g, "''")}'; if(Test-Path $s){(New-Object Media.SoundPlayer $s).PlaySync()}else{[console]::Beep(800,300)}`;
-    exec(`powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(ps, 'utf16le').toString('base64')}`, { timeout: 15000, windowsHide: true });
+    powershell('sound', `$s='${soundPath.replace(/'/g, "''")}'; if(Test-Path $s){(New-Object Media.SoundPlayer $s).PlaySync()}else{[console]::Beep(800,300)}`);
   } else {
-    execFile('afplay', [soundPath], { timeout: 15000 });
+    execFile('afplay', [soundPath], { timeout: 15000 }, (err) => { if (err) log(`sound failed: ${err.message}`); });
   }
 }
 
@@ -307,11 +401,10 @@ function showOsBalloon(heading, body) {
   }
   if (IS_WIN) {
     const q = (/** @type {string} */ s) => s.replace(/'/g, "''");
-    const ps = `Add-Type -AssemblyName System.Windows.Forms; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::Information; $n.Visible=$true; $n.ShowBalloonTip(4000,'${q(heading)}','${q(body)}',[System.Windows.Forms.ToolTipIcon]::None); Start-Sleep -Milliseconds 4500; $n.Dispose()`;
-    exec(`powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(ps, 'utf16le').toString('base64')}`, { timeout: 15000, windowsHide: true });
+    powershell('balloon', `Add-Type -AssemblyName System.Windows.Forms; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::Information; $n.Visible=$true; $n.ShowBalloonTip(4000,'${q(heading)}','${q(body)}',[System.Windows.Forms.ToolTipIcon]::None); Start-Sleep -Milliseconds 4500; $n.Dispose()`);
   } else {
     const esc = (/** @type {string} */ s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    execFile('osascript', ['-e', `display notification "${esc(body)}" with title "${esc(heading)}"`]);
+    execFile('osascript', ['-e', `display notification "${esc(body)}" with title "${esc(heading)}"`], (err) => { if (err) log(`notification failed: ${err.message}`); });
   }
 }
 
@@ -330,9 +423,10 @@ function updateStatusBar() {
   if (!statusBar) return;
   const muted = isMuted();
   const working = router ? router.working() : [];
-  const icon = muted ? '$(mute)' : '$(unmute)';
+  const icon = nodeMissing ? '$(warning)' : muted ? '$(mute)' : '$(unmute)';
   statusBar.text = working.length ? `${icon} Claude · ${working.length} working` : `${icon} Claude`;
   const lines = [`Claude Notifier — sound ${muted ? 'off' : 'on'} (click to toggle)`];
+  if (nodeMissing) lines.unshift('⚠ "node" is not on PATH: Claude Code cannot run the notifier hooks.');
   if (working.length) {
     lines.push('', 'Still working in the background (no "finished" until done):');
     for (const w of working) lines.push(`• ${w.title} — ${w.waitingOn}`);

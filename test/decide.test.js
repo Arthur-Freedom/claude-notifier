@@ -29,17 +29,35 @@ test('the event names the chat with the title VS Code shows', () => {
   assert.equal(event.sessionId, realStops[2].session_id);
 });
 
-test('a running background agent always means still working', () => {
-  const d = core.decideStop({ background_tasks: [{ id: 'a1', type: 'subagent', status: 'running' }] }, { freshIds: new Set(), foundHumanPrompt: true });
+const trusted = (...ids) => ({ freshIds: new Set(ids), foundHumanPrompt: true });
+const untrusted = { freshIds: new Set(), foundHumanPrompt: false };
+
+test('a background agent started for this request means still working', () => {
+  const d = core.decideStop({ background_tasks: [{ id: 'a1', type: 'subagent', status: 'running' }] }, trusted('a1'));
   assert.equal(d.verdict, 'working');
   assert.match(d.reason, /1 background agent still running/);
 });
 
 test('workflows, teammates, cloud sessions and unknown task types count as agents', () => {
   for (const type of ['workflow', 'local_workflow', 'teammate', 'cloud session', 'MCP task', 'something-new']) {
-    const d = core.decideStop({ background_tasks: [{ id: 'x', type, status: 'running' }] }, { freshIds: new Set(), foundHumanPrompt: true });
+    const d = core.decideStop({ background_tasks: [{ id: 'x', type, status: 'running' }] }, trusted('x'));
     assert.equal(d.verdict, 'working', type);
   }
+});
+
+test('an agent proven to come from an EARLIER request cannot mute the chat for good', () => {
+  const d = core.decideStop({ background_tasks: [{ id: 'hung', type: 'subagent', status: 'running' }] }, trusted('something-else'));
+  assert.equal(d.verdict, 'finished');
+  assert.equal(d.oldAgents.length, 1);
+  assert.match(d.reason, /1 agent from an earlier request still running/);
+});
+
+test('when the user\'s last prompt cannot be found, agents hold back but shells do not', () => {
+  const tasks = [{ id: 'a', type: 'subagent', status: 'running' }];
+  assert.equal(core.decideStop({ background_tasks: tasks }, untrusted).verdict, 'working');
+  const shellsOnly = core.decideStop({ background_tasks: [{ id: 'b', type: 'shell', status: 'running' }] }, untrusted);
+  assert.equal(shellsOnly.verdict, 'finished');
+  assert.equal(shellsOnly.oldShells.length, 1);
 });
 
 test('a shell started for the current request means still working', () => {
@@ -71,7 +89,7 @@ test('tasks in a terminal status are not in flight', () => {
 
 test('a task with a missing or unknown status is assumed to be running', () => {
   for (const status of [undefined, '', 'pending', 'starting', 'queued']) {
-    const d = core.decideStop({ background_tasks: [{ id: 'a', type: 'subagent', status }] }, { freshIds: new Set(), foundHumanPrompt: true });
+    const d = core.decideStop({ background_tasks: [{ id: 'a', type: 'subagent', status }] }, trusted('a'));
     assert.equal(d.verdict, 'working', String(status));
   }
 });
@@ -95,9 +113,14 @@ test('stop_hook_active is skipped, as before', () => {
   assert.equal(core.decideStop({ stop_hook_active: true, background_tasks: [] }, null).verdict, 'skip');
 });
 
-test('if the transcript cannot be read, running shells count as current work', () => {
-  const d = core.decideStop({ background_tasks: [{ id: 'b', type: 'shell', status: 'running' }] }, null);
-  assert.equal(d.verdict, 'working');
+test('if the transcript cannot be read: agents still hold back, shells lean towards notifying', () => {
+  assert.equal(core.decideStop({ background_tasks: [{ id: 'a', type: 'subagent', status: 'running' }] }, null).verdict, 'working');
+  assert.equal(core.decideStop({ background_tasks: [{ id: 'b', type: 'shell', status: 'running' }] }, null).verdict, 'finished');
+});
+
+test('leftover agents and shells are both named in the reason', () => {
+  const d = core.decideStop({ background_tasks: [{ id: 'a', type: 'subagent', status: 'running' }, { id: 'b', type: 'shell', status: 'running' }] }, trusted());
+  assert.match(d.reason, /1 agent and 1 shell from an earlier request still running/);
 });
 
 test('an unreadable transcript is reported, and the event still goes out', () => {

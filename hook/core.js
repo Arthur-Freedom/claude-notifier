@@ -45,7 +45,9 @@ const LOG_MAX_BYTES = 512 * 1024;
 const TITLE_MAX_CHARS = 80;
 const SCAN_CHUNK_BYTES = 1 << 20;
 /** Never read more than this much of a transcript looking for the last human prompt. */
-const SCAN_MAX_BYTES = 64 << 20;
+const SCAN_MAX_BYTES = 32 << 20;
+/** Claude Code waits for the hook: give the transcript scan at most this long. */
+const SCAN_TIME_BUDGET_MS = 1500;
 /** Keep looking for a chat title for at most this much transcript. */
 const TITLE_SCAN_MAX_BYTES = 8 << 20;
 
@@ -73,7 +75,7 @@ function pathsFor(dir = __dirname) {
 
 /**
  * @typedef {{id?: string, type?: string, status?: string, description?: string, command?: string, agent_type?: string, name?: string}} BackgroundTask
- * @typedef {{verdict: 'skip'|'finished'|'working', reason: string, agents: BackgroundTask[], freshShells: BackgroundTask[], oldShells: BackgroundTask[]}} StopDecision
+ * @typedef {{verdict: 'skip'|'finished'|'working', reason: string, agents: BackgroundTask[], oldAgents: BackgroundTask[], freshShells: BackgroundTask[], oldShells: BackgroundTask[]}} StopDecision
  */
 
 /** @param {BackgroundTask} task */
@@ -96,7 +98,7 @@ function isShellLike(task) {
  * @returns {StopDecision}
  */
 function decideStop(payload, scan) {
-  const empty = { agents: [], freshShells: [], oldShells: [] };
+  const empty = { agents: [], oldAgents: [], freshShells: [], oldShells: [] };
   if (payload?.stop_hook_active === true) {
     return { verdict: 'skip', reason: 'stop hook is already continuing the turn', ...empty };
   }
@@ -107,24 +109,34 @@ function decideStop(payload, scan) {
     return { verdict: 'finished', reason: 'no background_tasks in payload (older Claude Code?)', ...empty };
   }
   const inFlight = tasks.filter((t) => t && typeof t === 'object' && isInFlight(t));
-  const agents = inFlight.filter((t) => !isShellLike(t));
+  // "For the current request" = launched after the user's last message, which
+  // only a readable transcript with that message found can prove.
+  const trusted = scan !== null && scan.foundHumanPrompt;
+  const isFresh = (/** @type {BackgroundTask} */ t) => trusted && typeof t.id === 'string' && scan.freshIds.has(t.id);
+  // Agents hold the notification back unless the transcript proves they come
+  // from an EARLIER request (then a hung one cannot mute the chat for good).
+  const agentLike = inFlight.filter((t) => !isShellLike(t));
+  const agents = agentLike.filter((t) => !trusted || isFresh(t));
+  const oldAgents = agentLike.filter((t) => trusted && !isFresh(t));
+  // Shells hold it back only when proven to be for the current request, so an
+  // unexpected transcript can never mute a chat behind a dev server.
   const shells = inFlight.filter(isShellLike);
-  // If the transcript could not be read, a running shell is assumed to belong
-  // to the current request: on real data that is right ~88% of the time.
-  const isFresh = (/** @type {BackgroundTask} */ t) => scan === null || (typeof t.id === 'string' && scan.freshIds.has(t.id));
   const freshShells = shells.filter(isFresh);
   const oldShells = shells.filter((t) => !isFresh(t));
+  const all = { agents, oldAgents, freshShells, oldShells };
 
   if (agents.length > 0) {
-    return { verdict: 'working', reason: `${plural(agents.length, 'background agent')} still running`, agents, freshShells, oldShells };
+    return { verdict: 'working', reason: `${plural(agents.length, 'background agent')} still running`, ...all };
   }
   if (freshShells.length > 0) {
-    return { verdict: 'working', reason: `${plural(freshShells.length, 'background shell')} started for this request still running`, agents, freshShells, oldShells };
+    return { verdict: 'working', reason: `${plural(freshShells.length, 'background shell')} started for this request still running`, ...all };
   }
-  const reason = oldShells.length > 0
-    ? `finished (${plural(oldShells.length, 'shell')} from an earlier request still running)`
-    : 'finished';
-  return { verdict: 'finished', reason, agents, freshShells, oldShells };
+  const leftovers = [
+    oldAgents.length ? plural(oldAgents.length, 'agent') : '',
+    oldShells.length ? plural(oldShells.length, 'shell') : '',
+  ].filter(Boolean).join(' and ');
+  const reason = leftovers ? `finished (${leftovers} from an earlier request still running)` : 'finished';
+  return { verdict: 'finished', reason, ...all };
 }
 
 /** @param {number} n @param {string} word */
@@ -139,9 +151,16 @@ function plural(n, word) {
 // ---------------------------------------------------------------------------
 
 /**
+ * Prompt origins that are NOT the human, as seen in real transcripts
+ * (README "Evidence"). Origins not listed here count as human, so an origin
+ * Claude Code adds later makes the notifier ring rather than go quiet.
+ */
+const NON_HUMAN_ORIGIN_KINDS = new Set(['task-notification', 'peer', 'scheduled', 'cron', 'system', 'hook', 'wakeup', 'loop']);
+const NON_HUMAN_TURN_ORIGINS = new Set(['task_notification', 'task-notification', 'peer', 'scheduled', 'cron', 'system', 'hook', 'wakeup', 'loop']);
+
+/**
  * Is this transcript entry a message the human typed (as opposed to a tool
  * result, a background-task wake-up, a scheduled prompt or a meta entry)?
- * Field values are the ones seen in real transcripts (README, "Evidence").
  * @param {any} o
  */
 function isHumanPrompt(o) {
@@ -156,15 +175,19 @@ function isHumanPrompt(o) {
   } else {
     return false;
   }
+  if (text.trimStart().startsWith('<task-notification>')) return false;
   const originKind = o.origin?.kind;
-  if (typeof originKind === 'string') return originKind === 'human';
-  if (typeof o.turnOrigin === 'string') return o.turnOrigin === 'human' || o.turnOrigin === 'sdk';
-  return !text.trimStart().startsWith('<task-notification>');
+  if (typeof originKind === 'string' && NON_HUMAN_ORIGIN_KINDS.has(originKind)) return false;
+  if (typeof o.turnOrigin === 'string' && NON_HUMAN_TURN_ORIGINS.has(o.turnOrigin)) return false;
+  if (o.promptSource === 'system') return false;
+  return true;
 }
 
 /**
- * Background task ids a tool result reports as launched (Bash with
- * run_in_background / auto-backgrounded, async Agent, Monitor, workflows).
+ * Task ids a main-thread tool result mentions: Bash run_in_background
+ * (backgroundTaskId), async Agent (agentId), Monitor ({taskId, timeoutMs,
+ * persistent} — no status field), workflows (taskId). Only ids that also show
+ * up in background_tasks are ever consulted, so collecting generously is safe.
  * @param {any} o
  * @returns {string[]}
  */
@@ -172,13 +195,11 @@ function launchedTaskIds(o) {
   if (!o || o.isSidechain) return [];
   const r = o.toolUseResult;
   if (!r || typeof r !== 'object' || Array.isArray(r)) return [];
-  const launched = typeof r.backgroundTaskId === 'string' || r.status === 'async_launched' || r.isAsync === true;
-  if (!launched) return [];
   return [r.backgroundTaskId, r.taskId, r.agentId, r.shellId].filter((x) => typeof x === 'string' && x.length > 0);
 }
 
 /**
- * @typedef {{freshIds: Set<string>, foundHumanPrompt: boolean, customTitle: string|null, aiTitle: string|null, lastPrompt: string|null, bytesScanned: number, linesAfterAiTitle: number}} TranscriptScan
+ * @typedef {{freshIds: Set<string>, foundHumanPrompt: boolean, customTitle: string|null, aiTitle: string|null, lastPrompt: string|null, bytesScanned: number, linesAfterAiTitle: number, outOfTime: boolean}} TranscriptScan
  */
 
 /**
@@ -191,15 +212,16 @@ const CUSTOM_TITLE_LOOKBEHIND_LINES = 40;
 
 /**
  * @param {string} file
- * @param {{chunkBytes?: number, maxBytes?: number, titleMaxBytes?: number}} [opts]
+ * @param {{chunkBytes?: number, maxBytes?: number, titleMaxBytes?: number, timeBudgetMs?: number}} [opts]
  * @returns {TranscriptScan}
  */
 function scanTranscript(file, opts = {}) {
   const chunkBytes = opts.chunkBytes ?? SCAN_CHUNK_BYTES;
   const maxBytes = opts.maxBytes ?? SCAN_MAX_BYTES;
   const titleMaxBytes = opts.titleMaxBytes ?? TITLE_SCAN_MAX_BYTES;
+  const deadline = Date.now() + (opts.timeBudgetMs ?? SCAN_TIME_BUDGET_MS);
   /** @type {TranscriptScan} */
-  const result = { freshIds: new Set(), foundHumanPrompt: false, customTitle: null, aiTitle: null, lastPrompt: null, bytesScanned: 0, linesAfterAiTitle: 0 };
+  const result = { freshIds: new Set(), foundHumanPrompt: false, customTitle: null, aiTitle: null, lastPrompt: null, bytesScanned: 0, linesAfterAiTitle: 0, outOfTime: false };
   const fd = fs.openSync(file, 'r');
   try {
     let pos = fs.fstatSync(fd).size;
@@ -212,6 +234,12 @@ function scanTranscript(file, opts = {}) {
       return needPrompt || needTitle;
     };
     while (pos > 0 && wantMore()) {
+      if (Date.now() > deadline) {
+        // Out of time: what was found stands; an unfound prompt leaves the
+        // scan untrusted, which leans towards notifying.
+        result.outOfTime = true;
+        break;
+      }
       const size = Math.min(chunkBytes, pos);
       pos -= size;
       const chunk = Buffer.alloc(size);
@@ -246,7 +274,7 @@ function visitLine(line, result) {
   if (result.aiTitle !== null) result.linesAfterAiTitle++;
   const maybeTitle = line.includes('"custom-title"') || line.includes('"ai-title"') || line.includes('"last-prompt"');
   const maybeLaunch = !result.foundHumanPrompt && line.includes('"toolUseResult"') &&
-    (line.includes('async_launched') || line.includes('backgroundTaskId') || line.includes('"isAsync":true'));
+    (line.includes('"taskId"') || line.includes('"agentId"') || line.includes('"backgroundTaskId"') || line.includes('"shellId"'));
   const maybePrompt = !result.foundHumanPrompt && !line.includes('"toolUseResult"') && line.includes('"type":"user"');
   if (!maybeTitle && !maybeLaunch && !maybePrompt) return;
   let o;
@@ -311,11 +339,45 @@ function liveExtensionMarkers(p, now = Date.now()) {
   return live;
 }
 
+const LEGACY_CHECK_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * Is this PID really a VS Code process? Old markers have no heartbeat, so a
+ * crashed window's marker plus a reused PID would otherwise look alive for
+ * ever. `tasklist` costs ~1 s, so answers are cached for 10 minutes.
+ * @param {ReturnType<typeof pathsFor>} p
+ * @param {number} pid
+ */
+function isVsCodeProcess(p, pid) {
+  if (process.platform !== 'win32') return true;
+  const cacheFile = path.join(p.dir, 'legacy-check.json');
+  let cache = {};
+  try { cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8')); } catch { /* none yet */ }
+  const hit = cache[pid];
+  if (hit && Date.now() - hit.at < LEGACY_CHECK_TTL_MS) return hit.isCode;
+  let isCode = true; // if tasklist cannot answer, trust the PID check
+  try {
+    const out = require('child_process').execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+    const image = (out.match(/^"([^"]+)"/m) ?? [])[1];
+    // Tests name their own stand-in process; nothing else sets this.
+    const expected = process.env.CLAUDE_NOTIFIER_VSCODE_IMAGE;
+    isCode = typeof image === 'string' && (expected ? image.toLowerCase() === expected.toLowerCase() : /^code(-insiders)?\.exe$/i.test(image));
+  } catch { /* keep the PID answer */ }
+  try {
+    fs.mkdirSync(p.dir, { recursive: true });
+    fs.writeFileSync(cacheFile, JSON.stringify({ ...cache, [pid]: { isCode, at: Date.now() } }));
+  } catch { /* cache is optional */ }
+  return isCode;
+}
+
 /** @param {ReturnType<typeof pathsFor>} p */
 function legacyExtensionAlive(p) {
   let names = [];
   try { names = fs.readdirSync(p.legacyActive); } catch { return false; }
-  return names.some((name) => isPidAlive(Number.parseInt(name, 10)));
+  return names.some((name) => {
+    const pid = Number.parseInt(name, 10);
+    return isPidAlive(pid) && isVsCodeProcess(p, pid);
+  });
 }
 
 /** @param {ReturnType<typeof pathsFor>} p */
@@ -462,6 +524,7 @@ function buildEvent(hook, payload) {
   if (hook === 'stop') {
     const decision = decideStop(payload, scan);
     return {
+      scan,
       scanError,
       decision,
       event: {
@@ -469,6 +532,7 @@ function buildEvent(hook, payload) {
         kind: decision.verdict === 'finished' ? 'finished' : decision.verdict === 'working' ? 'working' : 'skip',
         reason: decision.reason,
         agents: brief(decision.agents),
+        oldAgents: brief(decision.oldAgents),
         freshShells: brief(decision.freshShells),
         oldShells: brief(decision.oldShells),
       },
@@ -496,25 +560,32 @@ function headlineFor(event) {
  */
 function dispatch(p, event) {
   if (event.kind === 'skip') return 'skipped';
-  if (liveExtensionMarkers(p).length > 0) {
-    writeEvent(p, event);
-    return 'sent to extension';
-  }
   const notifies = event.kind === 'finished' || event.kind === 'question' || event.kind === 'permission';
-  if (legacyExtensionAlive(p)) {
-    // An extension window from before the upgrade is still running. It only
-    // understands the old one-line signal file and rings on every "done", so
-    // it is told only about real finishes.
-    if (!notifies) return 'held back (old extension window)';
-    const word = event.kind === 'finished' ? 'done' : event.kind === 'question' ? 'question' : 'input';
-    fs.writeFileSync(p.legacySignal, `${word} ${Math.floor(Date.now() / 1000)}`);
-    return `sent to old extension window (${word})`;
+  let handOffError = null;
+  try {
+    if (liveExtensionMarkers(p).length > 0) {
+      writeEvent(p, event);
+      return 'sent to extension';
+    }
+    if (legacyExtensionAlive(p)) {
+      // An extension window from before the upgrade is still running. It only
+      // understands the old one-line signal file and rings on every "done", so
+      // it is told only about real finishes.
+      if (!notifies) return 'held back (old extension window)';
+      const word = event.kind === 'finished' ? 'done' : event.kind === 'question' ? 'question' : 'input';
+      fs.writeFileSync(p.legacySignal, `${word} ${Math.floor(Date.now() / 1000)}`);
+      return `sent to old extension window (${word})`;
+    }
+  } catch (e) {
+    // Could not hand the event over: play it here rather than lose it.
+    handOffError = String(/** @type {any} */ (e)?.message ?? e);
   }
-  if (!notifies) return 'held back';
-  if (isMuted(p)) return 'muted';
+  const prefix = handOffError ? `hand-off failed (${handOffError}); ` : '';
+  if (!notifies) return `${prefix}held back`;
+  if (isMuted(p)) return `${prefix}muted`;
   const { heading, body } = headlineFor(event);
   const r = terminalFallback(p, event.kind, heading, body);
-  return r.dryRun ? `terminal fallback (dry run: sound=${r.wantSound} popup=${r.wantPopup})` : 'terminal fallback';
+  return prefix + (r.dryRun ? `terminal fallback (dry run: sound=${r.wantSound} popup=${r.wantPopup})` : 'terminal fallback');
 }
 
 /**
@@ -536,7 +607,7 @@ async function runHook(hook, opts = {}) {
       appendLog(p, { hook, error: 'stdin was not JSON', sample: raw.slice(0, 200) });
       return;
     }
-    const { event, decision, scanError } = buildEvent(hook, payload);
+    const { event, decision, scanError, scan } = buildEvent(hook, payload);
     const action = dispatch(p, event);
     appendLog(p, {
       hook,
@@ -545,7 +616,16 @@ async function runHook(hook, opts = {}) {
       kind: event.kind,
       reason: event.reason,
       action,
-      ...(decision ? { agents: decision.agents.length, freshShells: decision.freshShells.length, oldShells: decision.oldShells.length } : {}),
+      ...(decision ? {
+        agents: decision.agents.length,
+        oldAgents: decision.oldAgents.length,
+        freshShells: decision.freshShells.length,
+        oldShells: decision.oldShells.length,
+        tasks: (Array.isArray(payload.background_tasks) ? payload.background_tasks : []).map((t) => `${t?.type}:${t?.status}`),
+        promptFound: scan ? scan.foundHumanPrompt : null,
+        scannedKB: scan ? Math.round(scan.bytesScanned / 1024) : null,
+        ...(scan?.outOfTime ? { scanOutOfTime: true } : {}),
+      } : {}),
       ...(scanError ? { scanError } : {}),
       ms: Date.now() - started,
     });
@@ -560,6 +640,7 @@ module.exports = {
   EVENT_VERSION,
   MARKER_FRESH_MS,
   pathsFor,
+  appendLog,
   decideStop,
   isHumanPrompt,
   launchedTaskIds,

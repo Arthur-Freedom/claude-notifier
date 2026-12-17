@@ -20,7 +20,15 @@ background agents (or shells) finished.
 - A single overwritten signal file could lose events when two chats stopped together. Each
   hook call now writes its own event file (atomic rename). A 1.5 s poll backs up `fs.watch`.
 - A crashed window whose PID got reused could silence notifications indefinitely. Window
-  markers now carry a 60 s heartbeat and count only while fresh.
+  markers now carry a 60 s heartbeat and count only while fresh. Old-version markers are
+  accepted only if the PID really is a VS Code process.
+- Setup ran once per window start, so an old window closing later could strip the hooks
+  for good. Every window now re-checks every minute, restores what is missing and logs it.
+- Any hook entry containing "claude-notifier" was removed, including unrelated hooks and
+  user hooks sharing an entry with ours. Now only the exact notifier scripts are touched.
+- `settings.json` could lose a concurrent edit, and could be half-written if a rename
+  failed. It is now re-read before the swap, with no in-place fallback, and symlinks are
+  followed.
 
 ### Changed
 
@@ -34,5 +42,7 @@ background agents (or shells) finished.
 ### Added
 
 - Commands: **Show Hook Log** (`~/.claude/hooks/claude-notifier/notifier.log`), **Test Notification**.
-- 66 tests, including real Claude Code 2.1.351 payloads and a regression proof that the
-  original hook rang "done" for a chat still running an agent.
+- 86 tests, including real Claude Code 2.1.351 payloads and a regression proof that the
+  original hook rang "done" for a chat still running an agent. Every fix was checked by
+  undoing it and seeing a test fail.
+- One log for everything: hook verdicts and what each window showed, dropped or restored.

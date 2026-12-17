@@ -136,3 +136,13 @@ test('messages name the chat', () => {
   assert.equal(describe(ev('question', 'A', { title: 'T' })).message, 'Claude has a question: T');
   assert.deepEqual(describe(ev('finished', 'A', { title: 'T' })).heading, 'Claude finished');
 });
+
+test('leftover agents and shells are named in the finished message', () => {
+  assert.equal(describe(ev('finished', 'A', { title: 'T', oldAgents: [{}, {}], oldShells: [{}] })).message,
+    'Claude finished: T (2 background agents and 1 background shell from earlier still running)');
+});
+
+test('owner: a window whose workspace lies inside the chat folder beats the fallback', () => {
+  const instances = [{ pid: 3, folders: ['C:\\elsewhere'] }, { pid: 9, folders: ['C:\\work\\proj\\app'] }];
+  assert.equal(chooseOwner('C:\\work\\proj', instances, true), 9);
+});

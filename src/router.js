@@ -11,7 +11,7 @@ const WORKING_TTL_MS = 6 * 60 * 60 * 1000;
 /**
  * @typedef {{type?: string, description?: string}} TaskBrief
  * @typedef {{v?: number, ts: number, kind: string, sessionId: string, cwd: string, title: string, reason?: string,
- *   tool?: string, agents?: TaskBrief[], freshShells?: TaskBrief[], oldShells?: TaskBrief[]}} NotifierEvent
+ *   tool?: string, agents?: TaskBrief[], oldAgents?: TaskBrief[], freshShells?: TaskBrief[], oldShells?: TaskBrief[]}} NotifierEvent
  * @typedef {{pid: number, folders: string[]}} Instance
  */
 
@@ -26,8 +26,9 @@ function normPath(p, caseInsensitive) {
 
 /**
  * Which live extension window shows this event: the one whose workspace
- * contains the chat's folder (deepest folder wins). If no window contains it,
- * the lowest PID, so that exactly one window speaks.
+ * contains the chat's folder (deepest folder wins); else one whose workspace
+ * lies inside the chat's folder; else the lowest PID, so that exactly one
+ * window speaks.
  * @param {string} cwd
  * @param {Instance[]} instances
  * @param {boolean} [caseInsensitive] true on Windows
@@ -49,7 +50,14 @@ function chooseOwner(cwd, instances, caseInsensitive = process.platform === 'win
       }
     }
   }
-  return best ?? Math.min(...instances.map((i) => i.pid));
+  if (best !== null) return best;
+  for (const inst of [...instances].sort((a, b) => a.pid - b.pid)) {
+    if ((inst.folders ?? []).some((folder) => {
+      const f = normPath(folder, caseInsensitive);
+      return f && target && f.startsWith(`${target}/`);
+    })) return inst.pid;
+  }
+  return Math.min(...instances.map((i) => i.pid));
 }
 
 /** @param {number} n @param {string} word */
@@ -65,8 +73,10 @@ function plural(n, word) {
 function describe(event) {
   const title = event.title || 'Claude Code';
   if (event.kind === 'finished') {
-    const left = event.oldShells?.length ?? 0;
-    const note = left > 0 ? ` (${plural(left, 'background shell')} from earlier still running)` : '';
+    const agents = event.oldAgents?.length ?? 0;
+    const shells = event.oldShells?.length ?? 0;
+    const left = [agents ? plural(agents, 'background agent') : '', shells ? plural(shells, 'background shell') : ''].filter(Boolean).join(' and ');
+    const note = left ? ` (${left} from earlier still running)` : '';
     return { heading: 'Claude finished', body: title, message: `Claude finished: ${title}${note}` };
   }
   if (event.kind === 'question') {

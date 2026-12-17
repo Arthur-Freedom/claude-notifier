@@ -114,3 +114,53 @@ test('legacy forwarders are written for the old hook paths', () => {
   assert.match(ps1, /claude-notifier\\on-stop\.js/);
   assert.deepEqual(install.writeLegacyForwarders(dir, 'win32'), []);
 });
+
+test('a user hook sharing an entry with ours survives (only our inner hook goes)', () => {
+  const settings = { hooks: { Stop: [{ hooks: [
+    { type: 'command', command: 'powershell -File "C:\\Users\\me\\.claude\\hooks\\claude-notifier-on-stop.ps1"' },
+    { type: 'command', command: 'node "C:/my/own-stop-hook.js"' },
+  ] }] } };
+  const next = install.withNotifierHooks(settings, HOOK_DIR);
+  const commands = next.hooks.Stop.flatMap((e) => e.hooks.map((h) => h.command));
+  assert.ok(commands.includes('node "C:/my/own-stop-hook.js"'));
+  assert.equal(commands.filter((c) => /claude-notifier/.test(c)).length, 1);
+  const removed = install.withoutNotifierHooks(next);
+  assert.deepEqual(removed.hooks.Stop.flatMap((e) => e.hooks.map((h) => h.command)), ['node "C:/my/own-stop-hook.js"']);
+});
+
+test('unrelated hooks that merely mention claude-notifier are left alone', () => {
+  const dev = { matcher: 'Bash', hooks: [{ type: 'command', command: 'node "C:/work/claude-notifier/scripts/lint.js"' }] };
+  const next = install.withNotifierHooks({ hooks: { PostToolUse: [dev] } }, HOOK_DIR);
+  assert.deepEqual(next.hooks.PostToolUse, [dev]);
+  assert.deepEqual(install.withoutNotifierHooks(next).hooks.PostToolUse, [dev]);
+});
+
+test('settings.json holding null or an array is refused, not overwritten', () => {
+  const dir = tempDir();
+  for (const content of ['null', '[]', '"text"']) {
+    const file = path.join(dir, 'settings.json');
+    fs.writeFileSync(file, content);
+    const r = install.updateSettings(file, HOOK_DIR);
+    assert.equal(r.changed, false);
+    assert.match(r.error, /JSON object/);
+    assert.equal(fs.readFileSync(file, 'utf8'), content);
+  }
+});
+
+test('an edit by someone else during the update is kept, not overwritten', () => {
+  const dir = tempDir();
+  const file = path.join(dir, 'settings.json');
+  fs.writeFileSync(file, JSON.stringify({ model: 'opus' }));
+  let calls = 0;
+  const r = install.updateSettings(file, HOOK_DIR, (s, hookDir) => {
+    calls++;
+    // Claude Code writes the file while we are computing our change.
+    if (calls === 1) fs.writeFileSync(file, JSON.stringify({ model: 'opus', theme: 'dark' }));
+    return install.withNotifierHooks(s, hookDir);
+  });
+  assert.equal(r.changed, true);
+  assert.equal(calls, 2, 'redone from the new content');
+  const after = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(after.theme, 'dark');
+  assert.ok(after.hooks.Stop);
+});

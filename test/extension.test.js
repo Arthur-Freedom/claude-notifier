@@ -20,11 +20,11 @@ function fakeHome() {
   return home;
 }
 
-const envFor = (home) => ({ ...process.env, USERPROFILE: home, HOME: home, CLAUDE_NOTIFIER_DRY_RUN: '1' });
+const envFor = (home, extra = {}) => ({ ...process.env, USERPROFILE: home, HOME: home, CLAUDE_NOTIFIER_DRY_RUN: '1', ...extra });
 
 /** Start one "window". Resolves with its recorded calls when it exits. */
-function startWindow(home, folder, runMs, click = '1') {
-  const child = spawn(process.execPath, [HARNESS, folder, String(runMs), click], { env: envFor(home) });
+function startWindow(home, folder, runMs, click = '1', extraEnv = {}) {
+  const child = spawn(process.execPath, [HARNESS, folder, String(runMs), click], { env: envFor(home, extraEnv) });
   let out = '';
   let err = '';
   child.stdout.on('data', (d) => { out += d; });
@@ -73,6 +73,10 @@ test('real Stop sequence through the extension: one "finished", named, Open chat
   assert.match(logs, /dry run: would play .*tada\.wav/i, 'Hero falls back to tada on Windows, as before');
   assert.match(logs, /would show balloon "Claude finished" \/ "Background sleep and agent probe"/);
   assert.equal(calls.filter((c) => c.kind === 'warning').length, 0, JSON.stringify(calls.filter((c) => c.kind === 'warning')));
+  const audit = fs.readFileSync(path.join(home, '.claude', 'hooks', 'claude-notifier', 'notifier.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const shown = audit.filter((l) => l.source === 'extension');
+  assert.deepEqual(shown.map((l) => [l.kind, l.action]), [['finished', 'shown (sound+popup)']], 'one log shows hook verdicts and what was shown');
+  assert.deepEqual(audit.filter((l) => l.hook === 'stop').map((l) => l.kind), ['working', 'working', 'finished']);
 });
 
 test('activation registers the hooks in settings.json and keeps them after the window closes', async () => {
@@ -106,4 +110,22 @@ test('two windows: only the one whose workspace holds the chat speaks', async ()
   const [ownerCalls, otherCalls] = await Promise.all([owner, other]);
   assert.equal(ownerCalls.filter((c) => c.kind === 'info').length, 1);
   assert.equal(otherCalls.filter((c) => c.kind === 'info').length, 0);
+});
+
+test('heartbeat puts the hooks back after something removed them (old version shutting down)', async () => {
+  const home = fakeHome();
+  const settingsFile = path.join(home, '.claude', 'settings.json');
+  const forwarder = path.join(home, '.claude', 'hooks', 'claude-notifier-on-stop.ps1');
+  const win = startWindow(home, 'C:\\proj', 2500, '1', { CLAUDE_NOTIFIER_HEARTBEAT_MS: '300' });
+  await waitFor(() => markers(home).length === 1 && fs.existsSync(forwarder));
+  // What the old extension's shutdown does: strip our entries, delete its hook files.
+  fs.writeFileSync(settingsFile, JSON.stringify({ model: 'opus' }, null, 2));
+  fs.unlinkSync(forwarder);
+  await win;
+  const settings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+  assert.ok(settings.hooks?.Stop?.[0]?.hooks?.[0]?.command?.endsWith('/claude-notifier/on-stop.js"'), JSON.stringify(settings));
+  assert.equal(settings.model, 'opus');
+  assert.ok(fs.existsSync(forwarder), 'forwarder restored');
+  const log = fs.readFileSync(path.join(home, '.claude', 'hooks', 'claude-notifier', 'notifier.log'), 'utf8');
+  assert.match(log, /restored hooks/);
 });

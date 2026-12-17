@@ -42,19 +42,28 @@ flight. The docs describe this field as the way "to distinguish 'session is done
 is paused waiting for background work'". A task counts as running unless its status is
 terminal (`completed`, `failed`, `killed`, …).
 
-1. Any running task that is **not** a shell or monitor (`subagent`, `workflow`, `teammate`,
-   `cloud session`, `MCP task`, or a type added later) means **still working**. It will wake
-   the chat when it ends.
-2. A running **shell or monitor** launched *after your last message* means **still working**.
-   "After your last message" is read from the transcript: the hook walks it backwards to your
-   last typed prompt. Background-task wake-ups, scheduled prompts and messages from other
-   sessions do not count as prompts. It collects the ids of background work launched since
-   then.
-3. Otherwise the chat is **finished**.
+"For your current request" means launched after your last typed message. The hook reads this
+from the transcript, walking it backwards to your last prompt. Background-task wake-ups,
+scheduled prompts and messages from other sessions do not count as prompts. It collects the
+ids of background work launched since then, including Bash `run_in_background`, async
+agents, workflows and Monitor.
 
-Fallbacks: no `background_tasks` (older Claude Code) means finished, as the original did. An
-unreadable transcript means running shells count as current work. `stop_hook_active` is
-skipped, as before. Scheduled crons (`/loop`) do not hold anything back.
+1. A running **agent-like** task means **still working**. That covers anything that is not a
+   shell or monitor: `subagent`, `workflow`, `teammate`, `cloud session`, `MCP task`, or
+   a type added later. It will wake the chat when it ends. The one exception: an agent the
+   transcript proves comes from an earlier request does not hold back the notification, so
+   a hung agent cannot mute the chat for good.
+2. A running **shell or monitor** launched for your current request means **still working**.
+3. Otherwise the chat is **finished**, and leftovers are named in the message.
+
+Unknowns lean towards notifying, so the fix can never make a chat go quiet:
+- **Older Claude Code** (no `background_tasks`): finished, as in the original.
+- **Unreadable transcript, last prompt not found, or the 1.5 s scan budget runs out:** shells
+  count as leftovers. Agents still hold back.
+- **Prompt origins never seen before:** count as human.
+- **Task statuses never seen before:** count as running.
+- **Unchanged:** `stop_hook_active` is skipped, as before. Scheduled crons (`/loop`) hold
+  nothing back.
 
 ## Evidence
 
@@ -87,7 +96,7 @@ src/extension.js       VS Code: watches events, shows notifications, status bar,
 src/router.js          pure: which window speaks, per-chat state, message wording
 src/install.js         copies hooks, registers them in ~/.claude/settings.json, legacy forwarders
 src/uninstall.js       vscode:uninstall: removes hooks and files
-test/                  node:test suites (66 tests), incl. real-payload fixtures
+test/                  node:test suites (86 tests), incl. real-payload fixtures
 scripts/package.mjs    tests, then build the .vsix (`--install` installs it)
 scripts/replay-transcripts.js   the evidence replay above
 ```
@@ -136,12 +145,23 @@ old signal file. Reload each VS Code window when convenient. That activates the 
 **Open chat**, per-chat handling and the status bar.
 
 One-time caveat: on that reload the **old** extension's shutdown code removes its hook files
-and settings entries. The new extension puts them back as it starts.
+and settings entries. The new extension puts them back as it starts. Every running window
+re-checks every minute and restores anything taken away. That covers another window still
+on the old version closing later, or a hand edit of `settings.json`. Any restore is logged.
+
+`settings.json` safety:
+- The file is re-read just before it is replaced. If Claude Code or you changed it
+  meanwhile, the update is redone from the new content.
+- A symlinked file is followed.
+- It is never half-written; there is no in-place fallback.
+- A file that is not a JSON object is left untouched, with a warning.
+- Only these exact hook scripts are ever touched: `.claude/hooks/claude-notifier/on-*.js`
+  and the old `.claude/hooks/claude-notifier-on-*.ps1`.
 
 ## Develop
 
 ```sh
-npm test                          # 66 tests, ~10 s (spawns real hook processes; no sounds: dry run)
+npm test                          # 86 tests, ~25 s (spawns real hook processes; no sounds: dry run)
 node scripts/package.mjs --install  # tests, build claude-notifier-<version>.vsix, install into VS Code
 ```
 

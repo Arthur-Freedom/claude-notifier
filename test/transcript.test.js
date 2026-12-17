@@ -141,3 +141,43 @@ test('a half-written last line (Claude Code still appending) is tolerated', () =
   fs.appendFileSync(file, '{"type":"assistant","message":{"content":[{"ty');
   assert.deepEqual([...core.scanTranscript(file).freshIds], ['b']);
 });
+
+test('Monitor launches ({taskId, timeoutMs, persistent}, no status) are collected', () => {
+  const monitor = { type: 'user', isSidechain: false, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'Monitor started' }] }, toolUseResult: { taskId: 'blnlycc1b', timeoutMs: 1800000, persistent: false } };
+  const file = writeTranscript([human('watch CI'), monitor, assistant('watching')]);
+  assert.deepEqual([...core.scanTranscript(file).freshIds], ['blnlycc1b']);
+});
+
+test('multi-byte text split across tiny read chunks survives', () => {
+  const file = writeTranscript([
+    human('早上好 🌅 fix ünïcödé ✓'),
+    shellLaunch('b1'),
+    { type: 'custom-title', customTitle: 'Café ☕ 日本語 chat' },
+    { type: 'ai-title', aiTitle: 'x' },
+  ]);
+  for (const chunkBytes of [1, 2, 3, 5, 7]) {
+    const s = core.scanTranscript(file, { chunkBytes });
+    assert.equal(s.foundHumanPrompt, true, `chunk ${chunkBytes}`);
+    assert.deepEqual([...s.freshIds], ['b1'], `chunk ${chunkBytes}`);
+    assert.equal(s.customTitle, 'Café ☕ 日本語 chat', `chunk ${chunkBytes}`);
+  }
+});
+
+test('out of time: the scan stops and is not trusted', () => {
+  const file = writeTranscript([human('go'), shellLaunch('b')]);
+  const s = core.scanTranscript(file, { timeBudgetMs: -1 });
+  assert.equal(s.outOfTime, true);
+  assert.equal(s.foundHumanPrompt, false);
+});
+
+test('a transcript with no human prompt at all is not trusted', () => {
+  const file = writeTranscript([wake('x'), shellLaunch('b'), assistant('ok')]);
+  const s = core.scanTranscript(file);
+  assert.equal(s.foundHumanPrompt, false);
+});
+
+test('unknown future prompt origins count as human (ring rather than go quiet)', () => {
+  assert.equal(core.isHumanPrompt({ type: 'user', origin: { kind: 'ide-voice' }, message: { content: 'hello' } }), true);
+  assert.equal(core.isHumanPrompt({ type: 'user', promptSource: 'system', message: { content: 'automated' } }), false);
+  assert.equal(core.isHumanPrompt({ type: 'user', origin: { kind: 'human' }, message: { content: '<task-notification>\n<task-id>x</task-id>' } }), false);
+});

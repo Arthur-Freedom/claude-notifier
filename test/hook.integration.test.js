@@ -24,11 +24,11 @@ function hooksRoot() {
   return { root, dir };
 }
 
-function runHook(dir, name, payload, input) {
+function runHook(dir, name, payload, input, extraEnv = {}) {
   const started = Date.now();
   const r = spawnSync(process.execPath, [path.join(dir, `on-${name}.js`)], {
     input: input ?? JSON.stringify(payload),
-    env: { ...process.env, CLAUDE_NOTIFIER_DRY_RUN: '1' },
+    env: { ...process.env, CLAUDE_NOTIFIER_DRY_RUN: '1', ...extraEnv },
     encoding: 'utf8',
     timeout: 15000,
   });
@@ -82,16 +82,27 @@ test('hook finishes fast (Claude Code waits for it at the end of every turn)', (
   assert.ok(logLines(dir)[0].ms < 500, `core took ${logLines(dir)[0].ms} ms`);
 });
 
+// The stand-in "old VS Code window" is this test's own node process.
+const AS_VSCODE = { CLAUDE_NOTIFIER_VSCODE_IMAGE: path.basename(process.execPath) };
+
 test('old extension window still running: it is only told about real finishes', () => {
   const { root, dir } = hooksRoot();
   legacyMarker(root);
   const signal = path.join(root, 'claude-signal');
-  runHook(dir, 'stop', PAUSED_FOR_AGENT);
-  runHook(dir, 'stop', PAUSED_FOR_SHELL);
+  runHook(dir, 'stop', PAUSED_FOR_AGENT, undefined, AS_VSCODE);
+  runHook(dir, 'stop', PAUSED_FOR_SHELL, undefined, AS_VSCODE);
   assert.equal(fs.existsSync(signal), false, 'no "done" while background work runs');
-  runHook(dir, 'stop', ALL_DONE);
+  runHook(dir, 'stop', ALL_DONE, undefined, AS_VSCODE);
   assert.match(fs.readFileSync(signal, 'utf8'), /^done \d+$/);
   assert.deepEqual(events(dir), [], 'no event files without the new extension');
+});
+
+test('an old marker whose PID now belongs to another program is not mistaken for VS Code', { skip: !IS_WIN && 'process-name check is Windows-only' }, () => {
+  const { root, dir } = hooksRoot();
+  legacyMarker(root); // PID of node.exe, alive, but not VS Code
+  runHook(dir, 'stop', ALL_DONE);
+  assert.equal(logLines(dir)[0].action, 'terminal fallback (dry run: sound=true popup=true)');
+  assert.equal(fs.existsSync(path.join(root, 'claude-signal')), false);
 });
 
 test('regression proof: the ORIGINAL hook rang "done" while the agent was still running', { skip: !IS_WIN && 'needs Windows PowerShell' }, () => {

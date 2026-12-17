@@ -31,6 +31,8 @@ const EVENT_STALE_MS = 2 * 60 * 1000;
 /** Event files nobody claimed are deleted after this. */
 const EVENT_MAX_AGE_MS = 10 * 60 * 1000;
 const OPEN_CHAT = 'Open chat';
+/** Tests set this so nothing audible or visible leaves the process. */
+const DRY_RUN = process.env.CLAUDE_NOTIFIER_DRY_RUN === '1';
 
 /** Settings key and default sound per event kind (same as the original extension). */
 const KIND_SETTINGS = {
@@ -285,6 +287,10 @@ async function openChat(sessionId) {
 /** @param {string} soundName @param {'finished'|'question'|'permission'} kind */
 function playLocalSound(soundName, kind) {
   const soundPath = core.resolveSound(soundName, kind);
+  if (DRY_RUN) {
+    log(`dry run: would play ${soundPath}`);
+    return;
+  }
   if (IS_WIN) {
     const ps = `$s='${soundPath.replace(/'/g, "''")}'; if(Test-Path $s){(New-Object Media.SoundPlayer $s).PlaySync()}else{[console]::Beep(800,300)}`;
     exec(`powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(ps, 'utf16le').toString('base64')}`, { timeout: 15000, windowsHide: true });
@@ -295,6 +301,10 @@ function playLocalSound(soundName, kind) {
 
 /** @param {string} heading @param {string} body */
 function showOsBalloon(heading, body) {
+  if (DRY_RUN) {
+    log(`dry run: would show balloon "${heading}" / "${body}"`);
+    return;
+  }
   if (IS_WIN) {
     const q = (/** @type {string} */ s) => s.replace(/'/g, "''");
     const ps = `Add-Type -AssemblyName System.Windows.Forms; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::Information; $n.Visible=$true; $n.ShowBalloonTip(4000,'${q(heading)}','${q(body)}',[System.Windows.Forms.ToolTipIcon]::None); Start-Sleep -Milliseconds 4500; $n.Dispose()`;

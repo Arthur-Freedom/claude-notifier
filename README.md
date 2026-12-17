@@ -1,150 +1,148 @@
-# Claude Notifier
+# Claude Notifier (fork 99.x)
 
-[![VS Marketplace](https://img.shields.io/visual-studio-marketplace/v/SingularityInc.claude-notifier)](https://marketplace.visualstudio.com/items?itemName=SingularityInc.claude-notifier)
+Plays a sound and shows a notification when a **Claude Code chat has really finished**,
+needs permission, or asks a question. It names the chat, and **Open chat** jumps straight to it.
 
-Plays a sound and shows a notification when [Claude Code](https://claude.com/claude-code) finishes a task, needs permission, or asks a question.
+Fork of [ashmitb95/claude-notifier](https://github.com/ashmitb95/claude-notifier) 2.2.0 (GPL-3.0),
+installed locally as `SingularityInc.claude-notifier` 99.x so the marketplace never overwrites it.
 
-Stop watching the screen — go grab a coffee and let Claude ping you when it needs you.
+## The problem this fork fixes
 
-Works with **VSCode**, **terminal CLI**, **vim**, or any editor where you use Claude Code — on **macOS**, **Windows**, and **WSL**.
+Claude Code fires its `Stop` hook at the end of **every** main-agent turn. When a chat runs
+background agents or shells, the main agent ends a turn while that work is still running
+("waiting for the agents"). It ends another turn every time one of them reports back. The
+original notifier rang **"Claude has finished the task."** with the tada (trumpet) sound on
+each of them. For a chat with 4 agents that is 5 alarms, and only the last one is true. The
+popup did not say which chat, so you had to open every chat to find out that nothing had
+finished.
 
-## Install
+## What happens now
 
-### Option 1: VSCode Extension
+| Situation when a chat's turn ends | Original | Now |
+|---|---|---|
+| A background agent / workflow is still running | 🎺 "finished" | nothing; status bar shows `Claude · 1 working` |
+| A background shell or monitor **started for your current request** is still running (tests, builds) | 🎺 "finished" | nothing |
+| Only shells left over from an **earlier** request are running (dev server, long job) | 🎺 | 🎺 **Claude finished: \<chat name\>** (1 background shell from earlier still running) |
+| Nothing is running | 🎺 | 🎺 **Claude finished: \<chat name\>** · **Open chat** |
+| Needs permission / asks a question | sound | sound + **\<chat name\>** · **Open chat** |
 
-Install from the [VS Marketplace](https://marketplace.visualstudio.com/items?itemName=SingularityInc.claude-notifier):
+- **Chat name** = your own name for the chat (`/rename`), else the title VS Code shows in its
+  chat list, else the start of your last message, else the project folder.
+- **Open chat** runs Claude Code's own `claude-vscode.editor.open <session>`. If the chat is
+  already open, it is brought to the front; no duplicate tab is created.
+- **One window speaks.** With several VS Code windows open, only the window whose workspace
+  holds the chat shows it (before, every window rang).
+- **Per chat.** One chat still working never swallows another chat's "finished". Two chats
+  finishing together both notify (the old global debounce kept only one).
+
+## How it decides (single source of truth: `hook/core.js` → `decideStop`)
+
+Since Claude Code ~2.1.145 the `Stop` hook input carries `background_tasks`, the work still in
+flight. The docs describe this field as the way "to distinguish 'session is done' from 'session
+is paused waiting for background work'". A task counts as running unless its status is
+terminal (`completed`, `failed`, `killed`, …).
+
+1. Any running task that is **not** a shell or monitor (`subagent`, `workflow`, `teammate`,
+   `cloud session`, `MCP task`, or a type added later) means **still working**. It will wake
+   the chat when it ends.
+2. A running **shell or monitor** launched *after your last message* means **still working**.
+   "After your last message" is read from the transcript: the hook walks it backwards to your
+   last typed prompt. Background-task wake-ups, scheduled prompts and messages from other
+   sessions do not count as prompts. It collects the ids of background work launched since
+   then.
+3. Otherwise the chat is **finished**.
+
+Fallbacks: no `background_tasks` (older Claude Code) means finished, as the original did. An
+unreadable transcript means running shells count as current work. `stop_hook_active` is
+skipped, as before. Scheduled crons (`/loop`) do not hold anything back.
+
+## Evidence
+
+- **Real payloads.** An isolated headless run of Claude Code 2.1.351 (the build bundled with the
+  VS Code extension) launched one background shell and one agent. The `Stop` hook fired three
+  times: `[shell, subagent]` → `[shell]` → `[]`. The original rang three times; this rings once.
+  Those payloads and that transcript are the fixtures in `test/fixtures/`.
+- **Real history.** `scripts/replay-transcripts.js` replayed 834 turn ends from 13 of the
+  owner's transcripts (Dec 2026):
+
+  | Running when the turn ended | Chat woke itself next (so "finished" was false) | Human typed next |
+  |---|---|---|
+  | background agents | 79 | 2 |
+  | shells started for the current request | 390 | 54 (median 48 min later) |
+  | only shells from earlier requests | 86 | 74 |
+  | nothing | 17 | 103 |
+
+  Background shells here run a median of 7 minutes (p90 36 min), so a "wait N seconds" timer
+  cannot work. The rule above removes the false alarms of the first two rows (469 of 572). It
+  keeps notifying for leftovers, so a dev server cannot mute a chat forever. In the 56 cases
+  where the human typed while that work was still running, there is now no "finished". That
+  is correct, because the chat was still waiting on its own work.
+
+## Files
+
+```
+hook/core.js           decision, transcript scan, event + log writing, terminal fallback
+hook/on-*.js           Claude Code hook entry points (Stop, PermissionRequest, PreToolUse:AskUserQuestion)
+src/extension.js       VS Code: watches events, shows notifications, status bar, commands
+src/router.js          pure: which window speaks, per-chat state, message wording
+src/install.js         copies hooks, registers them in ~/.claude/settings.json, legacy forwarders
+src/uninstall.js       vscode:uninstall: removes hooks and files
+test/                  node:test suites (66 tests), incl. real-payload fixtures
+scripts/package.mjs    tests, then build the .vsix (`--install` installs it)
+scripts/replay-transcripts.js   the evidence replay above
+```
+
+At runtime (all under `~/.claude/hooks/`):
+
+```
+claude-notifier/core.js, on-*.js   copied from the extension on every start (only if changed)
+claude-notifier/events/            one JSON file per hook call, consumed by the owning window
+claude-notifier/active.d/<pid>     one marker per VS Code window (folders + 60 s heartbeat)
+claude-notifier/config.json        levels/sounds synced from VS Code settings (terminal fallback)
+claude-notifier/notifier.log       every hook decision, one JSON line (rotates at 512 KB)
+claude-notifier/muted              present = muted
+claude-notifier-on-*.ps1           forwarders at the OLD hook paths (see Upgrading)
+```
+
+## Checking what it did
+
+- Command **Claude Notifier: Show Hook Log** opens `notifier.log`. Each line shows the chat, the
+  verdict, why, and what was done (`sent to extension`, `held back`, `terminal fallback`, …).
+- Output channel **Claude Notifier** shows what each window received and showed.
+- Command **Claude Notifier: Test Notification** fires a sample "finished".
+
+## Hook registration
+
+`~/.claude/settings.json` gets exactly three entries, written only when they are wrong. The
+write is atomic, and the original file is backed up once as `settings.json.claude-notifier-backup`:
+
+```json
+"Stop":              [{ "hooks": [{ "type": "command", "command": "node \"C:/Users/<you>/.claude/hooks/claude-notifier/on-stop.js\"", "timeout": 15 }] }],
+"PermissionRequest": [{ "hooks": [{ "type": "command", "command": "node \".../on-permission.js\"", "timeout": 15 }] }],
+"PreToolUse":        [{ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "node \".../on-question.js\"", "timeout": 15 }] }]
+```
+
+Hooks run under **Node** (one tested implementation, about 60 ms) instead of three PowerShell
+copies (about 500 ms each just to start). Unlike the original, closing VS Code **does not**
+remove the hooks. When no window is running, the hook plays the sound itself (terminal use).
+
+## Upgrading from the original (what happens to chats already running)
+
+Running Claude Code sessions keep the hook commands they started with: the old
+`powershell -File ...\claude-notifier-on-stop.ps1`. Those three `.ps1` files are replaced by
+**forwarders** to the Node hooks, so already-running chats get the new behaviour at once. While
+an old extension window is still running, the hook tells it only about real finishes, using its
+old signal file. Reload each VS Code window when convenient. That activates the chat names,
+**Open chat**, per-chat handling and the status bar.
+
+One-time caveat: on that reload the **old** extension's shutdown code removes its hook files
+and settings entries. The new extension puts them back as it starts.
+
+## Develop
 
 ```sh
-code --install-extension SingularityInc.claude-notifier
+npm test                          # 66 tests, ~10 s (spawns real hook processes; no sounds: dry run)
+node scripts/package.mjs --install  # tests, build claude-notifier-<version>.vsix, install into VS Code
 ```
 
-Or search for **"Claude Notifier"** in the Extensions tab (`Cmd+Shift+X` / `Ctrl+Shift+X`).
-
-The extension auto-configures everything on activation. Reload VSCode after installing.
-
-### Option 2: Homebrew (macOS / Linux)
-
-```sh
-brew tap ashmitb95/claude-notifier
-brew install claude-notifier
-```
-
-If `brew install` fails (e.g. outdated Command Line Tools), use the curl method below.
-
-To uninstall:
-
-```sh
-brew uninstall claude-notifier
-claude-notifier-uninstall  # remove hooks from ~/.claude/settings.json
-```
-
-### Option 3: CLI (curl)
-
-**macOS / Linux / WSL:**
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/ashmitb95/claude-notifier/main/install.sh | bash
-```
-
-To uninstall:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/ashmitb95/claude-notifier/main/uninstall.sh | bash
-```
-
-**Windows (PowerShell):**
-
-```powershell
-irm https://raw.githubusercontent.com/ashmitb95/claude-notifier/main/install.ps1 | iex
-```
-
-> If you don't have a PowerShell install script yet, use the VSCode extension — it auto-configures everything on Windows.
-
-## Settings
-
-Open **Settings** → search **"Claude Notifier"** (`Cmd+,` / `Ctrl+,`), or add to your `settings.json`:
-
-```jsonc
-{
-  // Per-event notification level: "sound+popup" | "sound" | "popup" | "off"
-  "claudeNotifier.taskCompleted.level": "sound+popup",
-  "claudeNotifier.needsPermission.level": "sound+popup",
-  "claudeNotifier.asksQuestion.level": "sound+popup",
-
-  // Per-event sound preset (see list below)
-  "claudeNotifier.taskCompleted.sound": "Hero",
-  "claudeNotifier.needsPermission.sound": "Glass",
-  "claudeNotifier.asksQuestion.sound": "Funk"
-}
-```
-
-**Notification levels:**
-
-| Level         | Sound | OS notification | VSCode toast |
-| ------------- | ----- | --------------- | ------------ |
-| `sound+popup` | Yes   | Yes             | Yes          |
-| `sound`       | Yes   | No              | No           |
-| `popup`       | No    | Yes             | Yes          |
-| `off`         | No    | No              | No           |
-
-**Sound presets:**
-- macOS: Basso, Blow, Bottle, Frog, Funk, Glass, Hero, Morse, Ping, Pop, Purr, Sosumi, Submarine, Tink
-- Windows: Windows Notify, tada, chimes, chord, ding, notify, ringin, Windows Background
-
-The global **mute toggle** (status bar speaker icon or `Claude Notifier: Toggle Sound` in the command palette) overrides all per-event settings.
-
-## How it works
-
-Three [Claude Code hooks](https://docs.anthropic.com/en/docs/claude-code/hooks) are registered:
-
-| Hook                           | Trigger                    |
-| ------------------------------ | -------------------------- |
-| `Stop`                         | Claude finishes responding |
-| `PermissionRequest`            | Claude needs tool approval |
-| `PreToolUse` (AskUserQuestion) | Claude asks a question     |
-
-Each hook reads `~/.claude/hooks/claude-notifier-config.json` (synced from VSCode settings) to determine which sound to play and whether to show notifications.
-
-On **macOS**, hooks use `afplay` and `osascript`. On **Windows** and **WSL**, hooks use PowerShell with `NotifyIcon` balloon tips and system sounds.
-
-## Mute/unmute (CLI)
-
-**macOS / Linux / WSL:**
-
-```sh
-touch ~/.claude/hooks/claude-notifier-muted   # mute
-rm ~/.claude/hooks/claude-notifier-muted      # unmute
-```
-
-**Windows PowerShell:**
-
-```powershell
-New-Item "$env:USERPROFILE\.claude\hooks\claude-notifier-muted"   # mute
-Remove-Item "$env:USERPROFILE\.claude\hooks\claude-notifier-muted" # unmute
-```
-
-## Platform support
-
-| Platform | VSCode Extension | CLI Install | Hook runner                                               |
-| -------- | ---------------- | ----------- | --------------------------------------------------------- |
-| macOS    | Yes              | Yes         | Node.js                                                   |
-| Windows  | Yes              | VSCode only | PowerShell                                                |
-| WSL      | Yes              | Yes         | Node.js (calls `powershell.exe` for sounds/notifications) |
-
-## Contributing
-
-Bug reports and feature requests are welcome — please [open an issue](https://github.com/ashmitb95/claude-notifier/issues/new) first so we can discuss the change before code is written. For pull requests:
-
-- Branch from `main` and keep changes focused — one fix or feature per PR.
-- Follow the existing commit style (`fix:`, `feat:`, `chore:` …).
-- Test your changes locally on the platform(s) you've touched (macOS, Windows, or WSL) and note what you verified in the PR description.
-
-### Contributors
-
-Thanks to everyone who has contributed to this project:
-
-[![Contributors](https://contrib.rocks/image?repo=ashmitb95/claude-notifier)](https://github.com/ashmitb95/claude-notifier/graphs/contributors)
-
-## License
-
-[GPL-3.0](LICENSE.md)
+Every change: bump `version` in package.json and add a CHANGELOG entry.

@@ -1,0 +1,273 @@
+// @ts-check
+'use strict';
+/**
+ * Installs Claude Notifier's hooks into ~/.claude and keeps them there.
+ *
+ * Differences from the original extension, on purpose:
+ *   - Hooks run under Node (one shared, tested decision in hook/core.js)
+ *     instead of three PowerShell copies; PowerShell took ~0.5 s just to start.
+ *   - settings.json is only written when our three entries are actually wrong,
+ *     with an atomic replace and a one-time backup. Other hooks keep their place.
+ *   - Hooks are NOT removed when a VS Code window closes (the original did, so
+ *     terminal sessions lost notifications whenever VS Code was closed).
+ *     They are removed only by the uninstall script.
+ *   - The old PowerShell hook paths become small forwarders to the Node hooks,
+ *     so Claude Code sessions that started before the switch (and still hold
+ *     the old command in their hook snapshot) get the new behaviour too.
+ */
+
+const fs = require('fs');
+const path = require('path');
+
+const HOOK_FILES = ['core.js', 'on-stop.js', 'on-permission.js', 'on-question.js'];
+const HOOK_SPECS = [
+  { event: 'Stop', file: 'on-stop.js', legacy: 'claude-notifier-on-stop' },
+  { event: 'PermissionRequest', file: 'on-permission.js', legacy: 'claude-notifier-on-permission' },
+  { event: 'PreToolUse', file: 'on-question.js', legacy: 'claude-notifier-on-question', matcher: 'AskUserQuestion' },
+];
+/** Hook events the original extension ever wrote entries for. */
+const NOTIFIER_EVENT_TYPES = ['Stop', 'PermissionRequest', 'PreToolUse', 'Notification', 'SubagentStop'];
+const HOOK_TIMEOUT_SECONDS = 15;
+const MARK = 'claude-notifier';
+
+/** @param {string} p */
+function forward(p) {
+  return p.replace(/\\/g, '/');
+}
+
+/** @param {string} hookDir @param {string} file */
+function hookCommand(hookDir, file) {
+  return `node "${forward(path.join(hookDir, file))}"`;
+}
+
+/** @param {any} entry */
+function isNotifierEntry(entry) {
+  return Array.isArray(entry?.hooks) && entry.hooks.some((/** @type {any} */ h) => typeof h?.command === 'string' && h.command.includes(MARK));
+}
+
+/** @param {{matcher?: string, file: string}} spec @param {string} hookDir */
+function desiredEntry(spec, hookDir) {
+  /** @type {any} */
+  const entry = {};
+  if (spec.matcher) entry.matcher = spec.matcher;
+  entry.hooks = [{ type: 'command', command: hookCommand(hookDir, spec.file), timeout: HOOK_TIMEOUT_SECONDS }];
+  return entry;
+}
+
+/**
+ * Pure: settings with exactly our hook entries. Every other entry, and the
+ * order of everything, is kept; ours take the slot the old ones had.
+ * @param {any} settings
+ * @param {string} hookDir
+ */
+function withNotifierHooks(settings, hookDir) {
+  const next = JSON.parse(JSON.stringify(settings ?? {}));
+  if (!next.hooks || typeof next.hooks !== 'object' || Array.isArray(next.hooks)) next.hooks = {};
+  /** @type {Record<string, number>} */
+  const slot = {};
+  for (const type of NOTIFIER_EVENT_TYPES) {
+    const list = next.hooks[type];
+    if (!Array.isArray(list)) continue;
+    const at = list.findIndex(isNotifierEntry);
+    if (at !== -1) slot[type] = at;
+    next.hooks[type] = list.filter((e) => !isNotifierEntry(e));
+  }
+  for (const spec of HOOK_SPECS) {
+    const list = Array.isArray(next.hooks[spec.event]) ? next.hooks[spec.event] : [];
+    const at = slot[spec.event] ?? list.length;
+    list.splice(Math.min(at, list.length), 0, desiredEntry(spec, hookDir));
+    next.hooks[spec.event] = list;
+  }
+  for (const type of Object.keys(next.hooks)) {
+    if (Array.isArray(next.hooks[type]) && next.hooks[type].length === 0) delete next.hooks[type];
+  }
+  return next;
+}
+
+/**
+ * Pure: settings with every notifier hook entry removed (uninstall).
+ * @param {any} settings
+ */
+function withoutNotifierHooks(settings) {
+  const next = JSON.parse(JSON.stringify(settings ?? {}));
+  if (!next.hooks || typeof next.hooks !== 'object') return next;
+  for (const type of Object.keys(next.hooks)) {
+    if (!Array.isArray(next.hooks[type])) continue;
+    next.hooks[type] = next.hooks[type].filter((/** @type {any} */ e) => !isNotifierEntry(e));
+    if (next.hooks[type].length === 0) delete next.hooks[type];
+  }
+  if (Object.keys(next.hooks).length === 0) delete next.hooks;
+  return next;
+}
+
+/**
+ * Write a file atomically (temp file + rename). Windows can refuse the rename
+ * while another process has the target open; then retry, then write in place.
+ * @param {string} file
+ * @param {string} content
+ */
+function writeAtomic(file, content) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, content);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (e) {
+      if (attempt === 4) break;
+      const until = Date.now() + 40;
+      while (Date.now() < until) { /* brief spin; this runs once per activation at most */ }
+    }
+  }
+  fs.writeFileSync(file, content);
+  try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+}
+
+/**
+ * Make settings.json carry exactly our hook entries.
+ * @param {string} settingsFile
+ * @param {string} hookDir
+ * @param {(settings: any, hookDir: string) => any} [transform]
+ * @returns {{changed: boolean, error?: string}}
+ */
+function updateSettings(settingsFile, hookDir, transform = withNotifierHooks) {
+  let raw = '';
+  try {
+    raw = fs.readFileSync(settingsFile, 'utf8');
+  } catch (e) {
+    if (/** @type {any} */ (e).code !== 'ENOENT') return { changed: false, error: `cannot read ${settingsFile}: ${e}` };
+  }
+  let current = {};
+  if (raw.trim()) {
+    try {
+      current = JSON.parse(raw.replace(/^﻿/, ''));
+    } catch (e) {
+      // Never overwrite a settings file we cannot parse: that would destroy it.
+      return { changed: false, error: `${settingsFile} is not valid JSON, left untouched: ${e}` };
+    }
+  }
+  const next = transform(current, hookDir);
+  if (JSON.stringify(next) === JSON.stringify(current)) return { changed: false };
+  const backup = `${settingsFile}.claude-notifier-backup`;
+  if (raw && !fs.existsSync(backup)) fs.writeFileSync(backup, raw);
+  fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+  writeAtomic(settingsFile, `${JSON.stringify(next, null, 2)}\n`);
+  return { changed: true };
+}
+
+/**
+ * Copy the bundled hook scripts into ~/.claude/hooks/claude-notifier/ when
+ * they differ. Returns the names that were (re)written.
+ * @param {string} srcDir
+ * @param {string} hookDir
+ */
+function copyHookFiles(srcDir, hookDir) {
+  fs.mkdirSync(hookDir, { recursive: true });
+  const written = [];
+  for (const name of HOOK_FILES) {
+    const src = fs.readFileSync(path.join(srcDir, name), 'utf8');
+    const dest = path.join(hookDir, name);
+    let cur = null;
+    try { cur = fs.readFileSync(dest, 'utf8'); } catch { /* new */ }
+    if (cur !== src) {
+      writeAtomic(dest, src);
+      written.push(name);
+    }
+  }
+  return written;
+}
+
+/**
+ * Forwarder written at an old hook path.
+ * @param {string} file target Node hook file name, e.g. on-stop.js
+ * @param {'ps1'|'js'} ext
+ */
+function legacyForwarder(file, ext) {
+  if (ext === 'ps1') {
+    return [
+      '# Claude Notifier: forwards to the Node hook in .\\claude-notifier\\.',
+      '# Kept for Claude Code sessions that started before the switch and still',
+      '# run this path. Harmless; rewritten by the extension if deleted.',
+      "$ErrorActionPreference = 'SilentlyContinue'",
+      '[Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false',
+      '$OutputEncoding = New-Object System.Text.UTF8Encoding $false',
+      '$raw = [Console]::In.ReadToEnd()',
+      `$raw | & node (Join-Path $PSScriptRoot 'claude-notifier\\${file}')`,
+      'exit 0',
+      '',
+    ].join('\r\n');
+  }
+  return [
+    '#!/usr/bin/env node',
+    '// Claude Notifier: forwards to the Node hook in ./claude-notifier/ (kept for older sessions).',
+    `require(require('path').join(__dirname, 'claude-notifier', '${file}'));`,
+    '',
+  ].join('\n');
+}
+
+/**
+ * @param {string} hooksRoot ~/.claude/hooks
+ * @param {NodeJS.Platform} [platform]
+ */
+function writeLegacyForwarders(hooksRoot, platform = process.platform) {
+  const ext = platform === 'win32' ? 'ps1' : 'js';
+  const written = [];
+  for (const spec of HOOK_SPECS) {
+    const dest = path.join(hooksRoot, `${spec.legacy}.${ext}`);
+    const content = legacyForwarder(spec.file, ext);
+    let cur = null;
+    try { cur = fs.readFileSync(dest, 'utf8'); } catch { /* new */ }
+    if (cur !== content) {
+      writeAtomic(dest, content);
+      written.push(path.basename(dest));
+    }
+  }
+  return written;
+}
+
+/**
+ * Full install, run on every activation. Idempotent; touches nothing that is
+ * already right.
+ * @param {{bundledHookDir: string, hookDir: string, hooksRoot: string, settingsFile: string, platform?: NodeJS.Platform}} o
+ */
+function installHooks(o) {
+  const copied = copyHookFiles(o.bundledHookDir, o.hookDir);
+  const forwarders = writeLegacyForwarders(o.hooksRoot, o.platform);
+  // Carry over a mute set with the old extension.
+  const legacyMuted = path.join(o.hooksRoot, 'claude-notifier-muted');
+  if (fs.existsSync(legacyMuted) && !fs.existsSync(path.join(o.hookDir, 'muted'))) fs.writeFileSync(path.join(o.hookDir, 'muted'), '');
+  const settings = updateSettings(o.settingsFile, o.hookDir);
+  return { copied, forwarders, settings };
+}
+
+/**
+ * Remove leftovers of the old extension that nothing reads any more. Only
+ * called when no old extension window is still running.
+ * @param {string} hooksRoot
+ */
+function removeLegacyLeftovers(hooksRoot) {
+  const removed = [];
+  for (const name of ['claude-signal', 'claude-notifier-config.json', 'claude-notifier-muted',
+    'claude-notifier-on-notification.ps1', 'claude-notifier-on-notification.js', 'claude-notifier-on-notification.sh']) {
+    try { fs.unlinkSync(path.join(hooksRoot, name)); removed.push(name); } catch { /* not there */ }
+  }
+  const legacyActive = path.join(hooksRoot, 'claude-notifier-active.d');
+  try { fs.rmSync(legacyActive, { recursive: true, force: true }); } catch { /* not there */ }
+  return removed;
+}
+
+module.exports = {
+  HOOK_FILES,
+  HOOK_SPECS,
+  hookCommand,
+  isNotifierEntry,
+  withNotifierHooks,
+  withoutNotifierHooks,
+  updateSettings,
+  copyHookFiles,
+  legacyForwarder,
+  writeLegacyForwarders,
+  installHooks,
+  removeLegacyLeftovers,
+  writeAtomic,
+};

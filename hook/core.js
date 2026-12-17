@@ -1,0 +1,576 @@
+// @ts-check
+'use strict';
+/**
+ * Claude Notifier — hook-side core.
+ *
+ * This file is the ONE place that decides whether a Claude Code chat has
+ * really finished. The VS Code extension only renders what this decides.
+ *
+ * Why a decision is needed at all: Claude Code fires the `Stop` hook at the end
+ * of EVERY main-agent turn. When the chat runs background agents or shells, the
+ * main agent ends a turn while that work is still running ("waiting for the
+ * agents"), and ends another turn each time one of them reports back. Every one
+ * of those used to ring "Claude has finished the task."
+ *
+ * The rule (measured on 834 real turn ends, see README):
+ *   - any background agent / workflow / other agent-like task still in flight
+ *       -> still working (it will wake the chat when it finishes)
+ *   - a background shell or monitor started since the user's last message
+ *       -> still working (the chat launched it for the current request)
+ *   - otherwise -> finished. Shells left over from an EARLIER request (a dev
+ *       server, a long job) do not hold the notification back.
+ *
+ * Copied by the extension to ~/.claude/hooks/claude-notifier/ and run by
+ * Claude Code as `node .../on-stop.js` (and on-permission.js, on-question.js).
+ * Everything is resolved relative to this file's folder, so tests can run a
+ * copy in a temp folder.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const EVENT_VERSION = 1;
+/** Statuses that mean a background task is no longer running. */
+const TERMINAL_STATUSES = new Set([
+  'completed', 'complete', 'done', 'finished', 'succeeded', 'success',
+  'failed', 'failure', 'error', 'errored', 'killed', 'stopped', 'cancelled',
+  'canceled', 'aborted', 'exited', 'timeout', 'timed_out', 'terminated',
+]);
+/** Task types that are processes rather than agents. Everything else is agent-like. */
+const SHELL_LIKE_TYPES = new Set(['shell', 'monitor', 'bash', 'local_bash', 'powershell']);
+const HOOK_WATCHDOG_MS = 4000;
+const MARKER_FRESH_MS = 3 * 60 * 1000;
+const LOG_MAX_BYTES = 512 * 1024;
+const TITLE_MAX_CHARS = 80;
+const SCAN_CHUNK_BYTES = 1 << 20;
+/** Never read more than this much of a transcript looking for the last human prompt. */
+const SCAN_MAX_BYTES = 64 << 20;
+/** Keep looking for a chat title for at most this much transcript. */
+const TITLE_SCAN_MAX_BYTES = 8 << 20;
+
+/** @param {string} [dir] */
+function pathsFor(dir = __dirname) {
+  const hooksRoot = path.dirname(dir);
+  return {
+    dir,
+    events: path.join(dir, 'events'),
+    active: path.join(dir, 'active.d'),
+    config: path.join(dir, 'config.json'),
+    muted: path.join(dir, 'muted'),
+    log: path.join(dir, 'notifier.log'),
+    // Left by Claude Notifier <= 2.2 / 99.0.0. Only used while an old
+    // extension instance is still running (until its window reloads).
+    legacyActive: path.join(hooksRoot, 'claude-notifier-active.d'),
+    legacySignal: path.join(hooksRoot, 'claude-signal'),
+    legacyMuted: path.join(hooksRoot, 'claude-notifier-muted'),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The decision
+// ---------------------------------------------------------------------------
+
+/**
+ * @typedef {{id?: string, type?: string, status?: string, description?: string, command?: string, agent_type?: string, name?: string}} BackgroundTask
+ * @typedef {{verdict: 'skip'|'finished'|'working', reason: string, agents: BackgroundTask[], freshShells: BackgroundTask[], oldShells: BackgroundTask[]}} StopDecision
+ */
+
+/** @param {BackgroundTask} task */
+function isInFlight(task) {
+  const status = String(task?.status ?? '').trim().toLowerCase();
+  return !TERMINAL_STATUSES.has(status);
+}
+
+/** @param {BackgroundTask} task */
+function isShellLike(task) {
+  return SHELL_LIKE_TYPES.has(String(task?.type ?? '').trim().toLowerCase());
+}
+
+/**
+ * Decide whether a Stop event means the chat is really finished.
+ * @param {any} payload Stop hook input from Claude Code.
+ * @param {{freshIds: Set<string>, foundHumanPrompt: boolean} | null} scan
+ *   Background task ids launched since the user's last message (from the
+ *   transcript). null when the transcript could not be read.
+ * @returns {StopDecision}
+ */
+function decideStop(payload, scan) {
+  const empty = { agents: [], freshShells: [], oldShells: [] };
+  if (payload?.stop_hook_active === true) {
+    return { verdict: 'skip', reason: 'stop hook is already continuing the turn', ...empty };
+  }
+  const tasks = payload?.background_tasks;
+  if (!Array.isArray(tasks)) {
+    // Older Claude Code builds do not report background work. Behave like the
+    // original notifier rather than going silent.
+    return { verdict: 'finished', reason: 'no background_tasks in payload (older Claude Code?)', ...empty };
+  }
+  const inFlight = tasks.filter((t) => t && typeof t === 'object' && isInFlight(t));
+  const agents = inFlight.filter((t) => !isShellLike(t));
+  const shells = inFlight.filter(isShellLike);
+  // If the transcript could not be read, a running shell is assumed to belong
+  // to the current request: on real data that is right ~88% of the time.
+  const isFresh = (/** @type {BackgroundTask} */ t) => scan === null || (typeof t.id === 'string' && scan.freshIds.has(t.id));
+  const freshShells = shells.filter(isFresh);
+  const oldShells = shells.filter((t) => !isFresh(t));
+
+  if (agents.length > 0) {
+    return { verdict: 'working', reason: `${plural(agents.length, 'background agent')} still running`, agents, freshShells, oldShells };
+  }
+  if (freshShells.length > 0) {
+    return { verdict: 'working', reason: `${plural(freshShells.length, 'background shell')} started for this request still running`, agents, freshShells, oldShells };
+  }
+  const reason = oldShells.length > 0
+    ? `finished (${plural(oldShells.length, 'shell')} from an earlier request still running)`
+    : 'finished';
+  return { verdict: 'finished', reason, agents, freshShells, oldShells };
+}
+
+/** @param {number} n @param {string} word */
+function plural(n, word) {
+  return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
+
+// ---------------------------------------------------------------------------
+// Transcript scan: what was launched since the user's last message, and the
+// chat's title. Reads the JSONL transcript backwards in chunks so a 100 MB
+// transcript costs about as much as a small one.
+// ---------------------------------------------------------------------------
+
+/**
+ * Is this transcript entry a message the human typed (as opposed to a tool
+ * result, a background-task wake-up, a scheduled prompt or a meta entry)?
+ * Field values are the ones seen in real transcripts (README, "Evidence").
+ * @param {any} o
+ */
+function isHumanPrompt(o) {
+  if (!o || o.type !== 'user' || o.isSidechain || o.isMeta || o.isCompactSummary || o.toolUseResult) return false;
+  const content = o.message?.content;
+  let text;
+  if (typeof content === 'string') {
+    text = content;
+  } else if (Array.isArray(content)) {
+    if (content.some((b) => b && b.type === 'tool_result')) return false;
+    text = content.filter((b) => b && b.type === 'text').map((b) => String(b.text ?? '')).join('\n');
+  } else {
+    return false;
+  }
+  const originKind = o.origin?.kind;
+  if (typeof originKind === 'string') return originKind === 'human';
+  if (typeof o.turnOrigin === 'string') return o.turnOrigin === 'human' || o.turnOrigin === 'sdk';
+  return !text.trimStart().startsWith('<task-notification>');
+}
+
+/**
+ * Background task ids a tool result reports as launched (Bash with
+ * run_in_background / auto-backgrounded, async Agent, Monitor, workflows).
+ * @param {any} o
+ * @returns {string[]}
+ */
+function launchedTaskIds(o) {
+  if (!o || o.isSidechain) return [];
+  const r = o.toolUseResult;
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return [];
+  const launched = typeof r.backgroundTaskId === 'string' || r.status === 'async_launched' || r.isAsync === true;
+  if (!launched) return [];
+  return [r.backgroundTaskId, r.taskId, r.agentId, r.shellId].filter((x) => typeof x === 'string' && x.length > 0);
+}
+
+/**
+ * @typedef {{freshIds: Set<string>, foundHumanPrompt: boolean, customTitle: string|null, aiTitle: string|null, lastPrompt: string|null, bytesScanned: number, linesAfterAiTitle: number}} TranscriptScan
+ */
+
+/**
+ * Claude Code re-records the chat's titles every turn, the custom title (if the
+ * user renamed the chat) on the line just before the generated one. So once
+ * the newest generated title is found, a custom title is either within a few
+ * lines or does not exist.
+ */
+const CUSTOM_TITLE_LOOKBEHIND_LINES = 40;
+
+/**
+ * @param {string} file
+ * @param {{chunkBytes?: number, maxBytes?: number, titleMaxBytes?: number}} [opts]
+ * @returns {TranscriptScan}
+ */
+function scanTranscript(file, opts = {}) {
+  const chunkBytes = opts.chunkBytes ?? SCAN_CHUNK_BYTES;
+  const maxBytes = opts.maxBytes ?? SCAN_MAX_BYTES;
+  const titleMaxBytes = opts.titleMaxBytes ?? TITLE_SCAN_MAX_BYTES;
+  /** @type {TranscriptScan} */
+  const result = { freshIds: new Set(), foundHumanPrompt: false, customTitle: null, aiTitle: null, lastPrompt: null, bytesScanned: 0, linesAfterAiTitle: 0 };
+  const fd = fs.openSync(file, 'r');
+  try {
+    let pos = fs.fstatSync(fd).size;
+    /** @type {Buffer} bytes of an incomplete line carried to the next (earlier) chunk */
+    let carry = Buffer.alloc(0);
+    const wantMore = () => {
+      const needPrompt = !result.foundHumanPrompt && result.bytesScanned < maxBytes;
+      const needTitle = result.customTitle === null && result.bytesScanned < titleMaxBytes &&
+        (result.aiTitle === null || result.linesAfterAiTitle < CUSTOM_TITLE_LOOKBEHIND_LINES);
+      return needPrompt || needTitle;
+    };
+    while (pos > 0 && wantMore()) {
+      const size = Math.min(chunkBytes, pos);
+      pos -= size;
+      const chunk = Buffer.alloc(size);
+      fs.readSync(fd, chunk, 0, size, pos);
+      result.bytesScanned += size;
+      let buf = Buffer.concat([chunk, carry]);
+      // The first line of buf may be cut off unless we are at the file start.
+      let start = 0;
+      if (pos > 0) {
+        const nl = buf.indexOf(0x0a);
+        if (nl === -1) { carry = buf; continue; }
+        carry = buf.subarray(0, nl);
+        start = nl + 1;
+      } else {
+        carry = Buffer.alloc(0);
+      }
+      const lines = buf.subarray(start).toString('utf8').split('\n');
+      for (let i = lines.length - 1; i >= 0; i--) {
+        visitLine(lines[i], result);
+        if (!wantMore()) break;
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return result;
+}
+
+/** @param {string} line @param {TranscriptScan} result */
+function visitLine(line, result) {
+  if (line.length < 2) return;
+  if (result.aiTitle !== null) result.linesAfterAiTitle++;
+  const maybeTitle = line.includes('"custom-title"') || line.includes('"ai-title"') || line.includes('"last-prompt"');
+  const maybeLaunch = !result.foundHumanPrompt && line.includes('"toolUseResult"') &&
+    (line.includes('async_launched') || line.includes('backgroundTaskId') || line.includes('"isAsync":true'));
+  const maybePrompt = !result.foundHumanPrompt && !line.includes('"toolUseResult"') && line.includes('"type":"user"');
+  if (!maybeTitle && !maybeLaunch && !maybePrompt) return;
+  let o;
+  try { o = JSON.parse(line); } catch { return; }
+  if (maybeTitle) {
+    if (o.type === 'custom-title' && result.customTitle === null && typeof o.customTitle === 'string' && o.customTitle.trim()) result.customTitle = o.customTitle.trim();
+    else if (o.type === 'ai-title' && result.aiTitle === null && typeof o.aiTitle === 'string' && o.aiTitle.trim()) result.aiTitle = o.aiTitle.trim();
+    else if (o.type === 'last-prompt' && result.lastPrompt === null && typeof o.lastPrompt === 'string' && o.lastPrompt.trim()) result.lastPrompt = o.lastPrompt.trim();
+  }
+  if (maybeLaunch) for (const id of launchedTaskIds(o)) result.freshIds.add(id);
+  if (maybePrompt && isHumanPrompt(o)) result.foundHumanPrompt = true;
+}
+
+/**
+ * The name the user sees for this chat: their own name for it, else the
+ * generated title VS Code shows, else the start of their last prompt, else the
+ * project folder.
+ * @param {Pick<TranscriptScan,'customTitle'|'aiTitle'|'lastPrompt'> | null} scan
+ * @param {string} [cwd]
+ */
+function chatTitle(scan, cwd) {
+  const raw = scan?.customTitle || scan?.aiTitle || scan?.lastPrompt || (cwd ? path.basename(cwd) : '') || 'Claude Code';
+  const oneLine = raw.replace(/\s+/g, ' ').trim();
+  return oneLine.length > TITLE_MAX_CHARS ? `${oneLine.slice(0, TITLE_MAX_CHARS - 1).trimEnd()}…` : oneLine;
+}
+
+// ---------------------------------------------------------------------------
+// Who shows the notification: the new extension, an old extension instance
+// still running from before the upgrade, or this hook itself (terminal use).
+// ---------------------------------------------------------------------------
+
+/** @param {number} pid */
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return /** @type {any} */ (e).code === 'EPERM'; }
+}
+
+/**
+ * Live extension instances. A marker counts only if its process is alive AND
+ * the extension refreshed it recently, so a crashed window whose PID was later
+ * reused cannot silence notifications for long.
+ * @param {ReturnType<typeof pathsFor>} p
+ * @param {number} [now]
+ */
+function liveExtensionMarkers(p, now = Date.now()) {
+  /** @type {{pid: number, folders: string[]}[]} */
+  const live = [];
+  let names = [];
+  try { names = fs.readdirSync(p.active); } catch { return live; }
+  for (const name of names) {
+    const pid = Number.parseInt(name, 10);
+    if (!Number.isInteger(pid) || String(pid) !== name) continue;
+    const file = path.join(p.active, name);
+    try {
+      if (now - fs.statSync(file).mtimeMs > MARKER_FRESH_MS) continue;
+      if (!isPidAlive(pid)) continue;
+      let folders = [];
+      try { folders = JSON.parse(fs.readFileSync(file, 'utf8')).folders ?? []; } catch { /* marker being rewritten */ }
+      live.push({ pid, folders: Array.isArray(folders) ? folders : [] });
+    } catch { /* marker vanished */ }
+  }
+  return live;
+}
+
+/** @param {ReturnType<typeof pathsFor>} p */
+function legacyExtensionAlive(p) {
+  let names = [];
+  try { names = fs.readdirSync(p.legacyActive); } catch { return false; }
+  return names.some((name) => isPidAlive(Number.parseInt(name, 10)));
+}
+
+/** @param {ReturnType<typeof pathsFor>} p */
+function isMuted(p) {
+  return fs.existsSync(p.muted) || fs.existsSync(p.legacyMuted);
+}
+
+/**
+ * Atomically drop one event file for the extension to pick up.
+ * @param {ReturnType<typeof pathsFor>} p
+ * @param {object} event
+ */
+function writeEvent(p, event) {
+  fs.mkdirSync(p.events, { recursive: true });
+  const base = `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  const tmp = path.join(p.events, `${base}.tmp`);
+  const file = path.join(p.events, `${base}.json`);
+  fs.writeFileSync(tmp, JSON.stringify(event));
+  fs.renameSync(tmp, file);
+  return file;
+}
+
+/** @param {ReturnType<typeof pathsFor>} p @param {object} entry */
+function appendLog(p, entry) {
+  try {
+    fs.mkdirSync(p.dir, { recursive: true });
+    try {
+      if (fs.statSync(p.log).size > LOG_MAX_BYTES) fs.renameSync(p.log, `${p.log}.1`);
+    } catch { /* no log yet */ }
+    fs.appendFileSync(p.log, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`);
+  } catch { /* logging must never break the hook */ }
+}
+
+// ---------------------------------------------------------------------------
+// Terminal fallback: no extension is running, so the hook plays the sound
+// itself. Detached, so Claude Code never waits for the sound to finish.
+// ---------------------------------------------------------------------------
+
+const WIN_SOUNDS = {
+  'Windows Notify': 'C:\\Windows\\Media\\Windows Notify.wav', tada: 'C:\\Windows\\Media\\tada.wav',
+  chimes: 'C:\\Windows\\Media\\chimes.wav', chord: 'C:\\Windows\\Media\\chord.wav',
+  ding: 'C:\\Windows\\Media\\ding.wav', notify: 'C:\\Windows\\Media\\notify.wav',
+  ringin: 'C:\\Windows\\Media\\ringin.wav', 'Windows Background': 'C:\\Windows\\Media\\Windows Background.wav',
+};
+const MAC_SOUND_NAMES = ['Basso', 'Blow', 'Bottle', 'Frog', 'Funk', 'Glass', 'Hero', 'Morse', 'Ping', 'Pop', 'Purr', 'Sosumi', 'Submarine', 'Tink'];
+/** Config key and default sound per event kind (same defaults as the original extension). */
+const KIND_CONFIG = {
+  finished: { key: 'taskCompleted', win: 'C:\\Windows\\Media\\tada.wav', mac: 'Hero' },
+  permission: { key: 'needsPermission', win: 'C:\\Windows\\Media\\Windows Notify.wav', mac: 'Glass' },
+  question: { key: 'asksQuestion', win: 'C:\\Windows\\Media\\Windows Notify.wav', mac: 'Funk' },
+};
+
+/** @param {ReturnType<typeof pathsFor>} p @param {'finished'|'permission'|'question'} kind */
+function eventConfig(p, kind) {
+  let cfg = {};
+  try { cfg = JSON.parse(fs.readFileSync(p.config, 'utf8'))?.[KIND_CONFIG[kind].key] ?? {}; } catch { /* defaults */ }
+  return { level: typeof cfg.level === 'string' ? cfg.level : 'sound+popup', sound: typeof cfg.sound === 'string' ? cfg.sound : '' };
+}
+
+/** @param {string} name @param {'finished'|'permission'|'question'} kind */
+function resolveSound(name, kind) {
+  if (process.platform === 'win32') {
+    if (WIN_SOUNDS[name]) return WIN_SOUNDS[name];
+    if (name && fs.existsSync(name)) return name;
+    return KIND_CONFIG[kind].win;
+  }
+  if (MAC_SOUND_NAMES.includes(name)) return `/System/Library/Sounds/${name}.aiff`;
+  if (name && fs.existsSync(name)) return name;
+  return `/System/Library/Sounds/${KIND_CONFIG[kind].mac}.aiff`;
+}
+
+/**
+ * @param {ReturnType<typeof pathsFor>} p
+ * @param {'finished'|'permission'|'question'} kind
+ * @param {string} heading
+ * @param {string} body
+ */
+function terminalFallback(p, kind, heading, body) {
+  const { level, sound } = eventConfig(p, kind);
+  const wantSound = level === 'sound+popup' || level === 'sound';
+  const wantPopup = level === 'sound+popup' || level === 'popup';
+  const soundPath = resolveSound(sound, kind);
+  if (process.env.CLAUDE_NOTIFIER_DRY_RUN === '1') return { dryRun: true, wantSound, wantPopup, soundPath };
+  if (process.platform === 'win32') {
+    const q = (/** @type {string} */ s) => s.replace(/'/g, "''");
+    const parts = [];
+    if (wantSound) parts.push(`$s='${q(soundPath)}'; if(Test-Path $s){(New-Object Media.SoundPlayer $s).PlaySync()}else{[console]::Beep(800,300)}`);
+    if (wantPopup) parts.push(`Add-Type -AssemblyName System.Windows.Forms; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::Information; $n.Visible=$true; $n.ShowBalloonTip(4000,'${q(heading)}','${q(body)}',[System.Windows.Forms.ToolTipIcon]::None); Start-Sleep -Milliseconds 4500; $n.Dispose()`);
+    if (parts.length === 0) return { wantSound, wantPopup, soundPath };
+    const encoded = Buffer.from(parts.join('; '), 'utf16le').toString('base64');
+    spawn('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  } else if (process.platform === 'darwin') {
+    if (wantSound) spawn('afplay', [soundPath], { detached: true, stdio: 'ignore' }).unref();
+    if (wantPopup) {
+      const esc = (/** @type {string} */ s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      spawn('osascript', ['-e', `display notification "${esc(body)}" with title "${esc(heading)}"`], { detached: true, stdio: 'ignore' }).unref();
+    }
+  }
+  return { wantSound, wantPopup, soundPath };
+}
+
+// ---------------------------------------------------------------------------
+// Hook entry point shared by on-stop.js, on-permission.js, on-question.js
+// ---------------------------------------------------------------------------
+
+/** @returns {Promise<string>} */
+function readStdin() {
+  return new Promise((resolve) => {
+    let raw = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (c) => { raw += c; });
+    process.stdin.on('end', () => resolve(raw));
+    process.stdin.on('error', () => resolve(raw));
+  });
+}
+
+/** @param {BackgroundTask[]} tasks */
+function brief(tasks) {
+  return tasks.slice(0, 8).map((t) => ({ type: t.type ?? '', description: String(t.description ?? t.name ?? t.command ?? '').slice(0, 120) }));
+}
+
+/**
+ * Turn one hook invocation into an event (or nothing).
+ * @param {'stop'|'permission'|'question'} hook
+ * @param {any} payload
+ */
+function buildEvent(hook, payload) {
+  const transcriptPath = typeof payload?.transcript_path === 'string' ? payload.transcript_path : '';
+  /** @type {TranscriptScan|null} */
+  let scan = null;
+  let scanError = null;
+  if (transcriptPath) {
+    try { scan = scanTranscript(transcriptPath); } catch (e) { scanError = String(/** @type {any} */ (e)?.message ?? e); }
+  }
+  const cwd = typeof payload?.cwd === 'string' ? payload.cwd : '';
+  const common = {
+    v: EVENT_VERSION,
+    ts: Date.now(),
+    sessionId: typeof payload?.session_id === 'string' ? payload.session_id : '',
+    cwd,
+    transcriptPath,
+    title: chatTitle(scan, cwd),
+  };
+  if (hook === 'stop') {
+    const decision = decideStop(payload, scan);
+    return {
+      scanError,
+      decision,
+      event: {
+        ...common,
+        kind: decision.verdict === 'finished' ? 'finished' : decision.verdict === 'working' ? 'working' : 'skip',
+        reason: decision.reason,
+        agents: brief(decision.agents),
+        freshShells: brief(decision.freshShells),
+        oldShells: brief(decision.oldShells),
+      },
+    };
+  }
+  if (hook === 'question') {
+    if (payload?.tool_name !== 'AskUserQuestion') return { scanError, decision: null, event: { ...common, kind: 'skip', reason: `not AskUserQuestion (${payload?.tool_name})` } };
+    return { scanError, decision: null, event: { ...common, kind: 'question', reason: 'asked a question' } };
+  }
+  const tool = typeof payload?.tool_name === 'string' ? payload.tool_name : '';
+  return { scanError, decision: null, event: { ...common, kind: 'permission', reason: 'needs permission', tool } };
+}
+
+/** @param {{kind: string, title: string, tool?: string, oldShells?: unknown[]}} event */
+function headlineFor(event) {
+  if (event.kind === 'finished') return { heading: 'Claude finished', body: event.title };
+  if (event.kind === 'question') return { heading: 'Claude has a question', body: event.title };
+  return { heading: 'Claude needs permission', body: event.tool ? `${event.title} (${event.tool})` : event.title };
+}
+
+/**
+ * Route an event to whoever should show it. Returns what was done, for the log.
+ * @param {ReturnType<typeof pathsFor>} p
+ * @param {any} event
+ */
+function dispatch(p, event) {
+  if (event.kind === 'skip') return 'skipped';
+  if (liveExtensionMarkers(p).length > 0) {
+    writeEvent(p, event);
+    return 'sent to extension';
+  }
+  const notifies = event.kind === 'finished' || event.kind === 'question' || event.kind === 'permission';
+  if (legacyExtensionAlive(p)) {
+    // An extension window from before the upgrade is still running. It only
+    // understands the old one-line signal file and rings on every "done", so
+    // it is told only about real finishes.
+    if (!notifies) return 'held back (old extension window)';
+    const word = event.kind === 'finished' ? 'done' : event.kind === 'question' ? 'question' : 'input';
+    fs.writeFileSync(p.legacySignal, `${word} ${Math.floor(Date.now() / 1000)}`);
+    return `sent to old extension window (${word})`;
+  }
+  if (!notifies) return 'held back';
+  if (isMuted(p)) return 'muted';
+  const { heading, body } = headlineFor(event);
+  const r = terminalFallback(p, event.kind, heading, body);
+  return r.dryRun ? `terminal fallback (dry run: sound=${r.wantSound} popup=${r.wantPopup})` : 'terminal fallback';
+}
+
+/**
+ * @param {'stop'|'permission'|'question'} hook
+ * @param {{dir?: string, readInput?: () => Promise<string>}} [opts]
+ */
+async function runHook(hook, opts = {}) {
+  const started = Date.now();
+  const p = pathsFor(opts.dir);
+  const watchdog = setTimeout(() => {
+    appendLog(p, { hook, error: `watchdog: gave up after ${HOOK_WATCHDOG_MS} ms` });
+    process.exit(0);
+  }, HOOK_WATCHDOG_MS);
+  watchdog.unref();
+  try {
+    const raw = await (opts.readInput ?? readStdin)();
+    let payload;
+    try { payload = JSON.parse(raw); } catch {
+      appendLog(p, { hook, error: 'stdin was not JSON', sample: raw.slice(0, 200) });
+      return;
+    }
+    const { event, decision, scanError } = buildEvent(hook, payload);
+    const action = dispatch(p, event);
+    appendLog(p, {
+      hook,
+      session: event.sessionId.slice(0, 8),
+      title: event.title,
+      kind: event.kind,
+      reason: event.reason,
+      action,
+      ...(decision ? { agents: decision.agents.length, freshShells: decision.freshShells.length, oldShells: decision.oldShells.length } : {}),
+      ...(scanError ? { scanError } : {}),
+      ms: Date.now() - started,
+    });
+  } catch (e) {
+    appendLog(p, { hook, error: String(/** @type {any} */ (e)?.stack ?? e) });
+  } finally {
+    clearTimeout(watchdog);
+  }
+}
+
+module.exports = {
+  EVENT_VERSION,
+  MARKER_FRESH_MS,
+  pathsFor,
+  decideStop,
+  isHumanPrompt,
+  launchedTaskIds,
+  scanTranscript,
+  chatTitle,
+  liveExtensionMarkers,
+  legacyExtensionAlive,
+  writeEvent,
+  buildEvent,
+  dispatch,
+  headlineFor,
+  runHook,
+  resolveSound,
+};

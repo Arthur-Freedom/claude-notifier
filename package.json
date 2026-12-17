@@ -1,10 +1,11 @@
 {
   "name": "claude-notifier",
   "displayName": "Claude Notifier",
-  "description": "Plays distinct sounds when Claude Code finishes a task or needs your input",
-  "version": "99.0.0",
+  "description": "Rings when a Claude Code chat has really finished (not when one of its background agents does), names the chat, and opens it in one click.",
+  "version": "99.1.0",
   "icon": "media/icon.png",
   "publisher": "SingularityInc",
+  "license": "GPL-3.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/ashmitb95/claude-notifier"
@@ -12,14 +13,26 @@
   "engines": {
     "vscode": "^1.85.0"
   },
-  "categories": ["Other"],
-  "activationEvents": ["onStartupFinished"],
-  "main": "./out/extension.js",
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./src/extension.js",
   "contributes": {
     "commands": [
       {
         "command": "claudeNotifier.toggleSound",
         "title": "Claude Notifier: Toggle Sound"
+      },
+      {
+        "command": "claudeNotifier.showLog",
+        "title": "Claude Notifier: Show Hook Log"
+      },
+      {
+        "command": "claudeNotifier.testNotification",
+        "title": "Claude Notifier: Test Notification"
       }
     ],
     "configuration": {
@@ -27,7 +40,12 @@
       "properties": {
         "claudeNotifier.taskCompleted.level": {
           "type": "string",
-          "enum": ["sound+popup", "sound", "popup", "off"],
+          "enum": [
+            "sound+popup",
+            "sound",
+            "popup",
+            "off"
+          ],
           "enumDescriptions": [
             "Play sound and show notification",
             "Play sound only",
@@ -35,7 +53,7 @@
             "Disabled"
           ],
           "default": "sound+popup",
-          "description": "Notification level when Claude finishes a task."
+          "description": "Notification level when a Claude chat has finished: no background agents still running and no background shells it started for your current request."
         },
         "claudeNotifier.taskCompleted.sound": {
           "type": "string",
@@ -44,7 +62,12 @@
         },
         "claudeNotifier.needsPermission.level": {
           "type": "string",
-          "enum": ["sound+popup", "sound", "popup", "off"],
+          "enum": [
+            "sound+popup",
+            "sound",
+            "popup",
+            "off"
+          ],
           "enumDescriptions": [
             "Play sound and show notification",
             "Play sound only",
@@ -61,7 +84,12 @@
         },
         "claudeNotifier.asksQuestion.level": {
           "type": "string",
-          "enum": ["sound+popup", "sound", "popup", "off"],
+          "enum": [
+            "sound+popup",
+            "sound",
+            "popup",
+            "off"
+          ],
           "enumDescriptions": [
             "Play sound and show notification",
             "Play sound only",
@@ -81,19 +109,14 @@
           "default": 2000,
           "minimum": 0,
           "maximum": 10000,
-          "description": "Milliseconds to wait after a 'done' signal before notifying. Collapses rapid subtask Stop events into a single notification. Lower = snappier; higher = safer against duplicates."
+          "description": "Milliseconds to wait after a chat finishes before notifying, in case the same chat reports again at once. Background agents and shells no longer trigger 'finished' at all, so this only smooths rare races."
         }
       }
     }
   },
   "scripts": {
-    "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./",
-    "vscode:uninstall": "node ./out/uninstall.js"
-  },
-  "devDependencies": {
-    "@types/vscode": "^1.85.0",
-    "@types/node": "^20.0.0",
-    "typescript": "^5.3.0"
+    "test": "node --test \"test/*.test.js\"",
+    "package": "node scripts/package.mjs",
+    "vscode:uninstall": "node ./src/uninstall.js"
   }
 }

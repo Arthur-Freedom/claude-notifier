@@ -1,0 +1,58 @@
+[
+  {
+    "session_id": "e7117f39-567c-480d-b13b-1e6abb6847d4",
+    "transcript_path": "<fixture>",
+    "cwd": "C:\\Users\\user\\AppData\\Local\\Temp\\claude\\s\\317437210077\\scratchpad\\probe\\work",
+    "hook_event_name": "Stop",
+    "stop_hook_active": false,
+    "last_assistant_message": "waiting",
+    "background_tasks": [
+      {
+        "id": "bo4j5yen9",
+        "type": "shell",
+        "status": "running",
+        "description": "Sleep 45 seconds in background",
+        "command": "sleep 45"
+      },
+      {
+        "id": "a7f21bd4b062c7660",
+        "type": "subagent",
+        "status": "running",
+        "description": "probe agent",
+        "agent_type": "general-purpose"
+      }
+    ],
+    "session_crons": [],
+    "prompt_id": "c462f8ac-551d-4d69-92cd-c800914fe05d"
+  },
+  {
+    "session_id": "e7117f39-567c-480d-b13b-1e6abb6847d4",
+    "transcript_path": "<fixture>",
+    "cwd": "C:\\Users\\user\\AppData\\Local\\Temp\\claude\\s\\317437210077\\scratchpad\\probe\\work",
+    "hook_event_name": "Stop",
+    "stop_hook_active": false,
+    "last_assistant_message": "noted",
+    "background_tasks": [
+      {
+        "id": "bo4j5yen9",
+        "type": "shell",
+        "status": "running",
+        "description": "Sleep 45 seconds in background",
+        "command": "sleep 45"
+      }
+    ],
+    "session_crons": [],
+    "prompt_id": "22fbf01e-245d-4cc8-9890-01fe925c80d9"
+  },
+  {
+    "session_id": "e7117f39-567c-480d-b13b-1e6abb6847d4",
+    "transcript_path": "<fixture>",
+    "cwd": "C:\\Users\\user\\AppData\\Local\\Temp\\claude\\s\\317437210077\\scratchpad\\probe\\work",
+    "hook_event_name": "Stop",
+    "stop_hook_active": false,
+    "last_assistant_message": "noted",
+    "background_tasks": [],
+    "session_crons": [],
+    "prompt_id": "58fcc674-3343-4f85-b03a-d89a63fae6bc"
+  }
+]

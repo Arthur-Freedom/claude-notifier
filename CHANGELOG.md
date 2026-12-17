@@ -1,51 +1,38 @@
 # Changelog
 
-## [2.2.0] - 2026-04-15
+## [99.1.0] - 2026-12-18
 
-Contributions in this release by [@agrigoriev](https://github.com/agrigoriev).
-
-### Added
-
-- Configurable debounce interval for task-completion notifications, suppressing rapid-fire alerts during back-to-back completions.
-- Improved notification handling and sound playback logic for more reliable cross-platform behavior.
+Fork of 2.2.0. Fixes "Claude has finished the task." ringing when only one of a chat's
+background agents (or shells) finished.
 
 ### Fixed
 
-- The question hook now guards against a missing `matcher` field. A misconfigured `PreToolUse` entry without `matcher: "AskUserQuestion"` previously fired the question notification on every tool call; the extension's setup check now rewrites such stale entries. ([#9](https://github.com/ashmitb95/claude-notifier/issues/9), [#10](https://github.com/ashmitb95/claude-notifier/pull/10))
-- Replaced the single `claude-notifier-active` flag file with a `claude-notifier-active.d/` directory containing one PID-named marker per live extension instance. This resolves two coordination bugs in the extension↔hook active-flag protocol: a stale flag lingering after an extension-host crash caused stop hooks to defer indefinitely; and with multiple VS Code windows open, the first to deactivate would tear down hooks while other windows remained active. Hooks now verify that at least one marker corresponds to a live process before deferring. ([#8](https://github.com/ashmitb95/claude-notifier/issues/8), [#9](https://github.com/ashmitb95/claude-notifier/issues/9))
+- **False "finished".** The `Stop` hook now reads `background_tasks` and the transcript.
+  It notifies only when no background agent is running and no background shell started for
+  the current request is running. On 834 real turn ends, this removes 469 of 572 false alarms.
+- **Which chat?** Notifications name the chat (custom title, else VS Code's title). They have
+  an **Open chat** button that brings that chat to the front.
+- Every VS Code window rang for every event. Now only the window holding the chat does.
+- One global debounce: a chat still working could swallow another chat's "finished", and two
+  chats finishing together rang once. State is now per chat.
+- Closing VS Code removed the hooks from `~/.claude/settings.json`, so terminal sessions went
+  silent. Hooks now stay until the extension is uninstalled.
+- A single overwritten signal file could lose events when two chats stopped together. Each
+  hook call now writes its own event file (atomic rename). A 1.5 s poll backs up `fs.watch`.
+- A crashed window whose PID got reused could silence notifications indefinitely. Window
+  markers now carry a 60 s heartbeat and count only while fresh.
 
-## [2.1.1] - 2026-04-03
+### Changed
 
-### Fixed
-
-- Windows hook scripts now correctly read VS Code settings. `$env:USERPROFILE` was not resolving when Claude Code spawned PowerShell with `-NoProfile -NonInteractive`, causing sound and notification level settings to be silently ignored and always falling back to defaults. Replaced with `$PSScriptRoot`, which reliably points to the hooks directory in all execution contexts. ([#4](https://github.com/ashmitb95/claude-notifier/issues/4))
-
-### Added
-
-- Remote session support: when Claude Code runs on a remote host (SSH, Dev Containers, WSL), the extension now plays a terminal bell via VS Code's BEL sequence, which is forwarded to the local client. Webview audio is blocked by Electron's autoplay policy in remote contexts, making this the reliable fallback.
-  ([#3](https://github.com/ashmitb95/claude-notifier/issues/3)) — thanks [@agrigoriev](https://github.com/agrigoriev)
-
-## [2.1.0] - 2026-03-20
-
-### Fixed
-
-- Marketplace republish to resolve extension visibility issue.
-
-## [2.0.0] - 2026-03-05
-
-### Added
-
-- Per-event notification levels: `sound+popup`, `sound`, `popup`, or `off` — configurable independently for task completion, permission requests, and questions.
-- Per-event sound presets for both macOS (Basso, Blow, Bottle, Frog, Funk, Glass, Hero, Morse, Ping, Pop, Purr, Sosumi, Submarine, Tink) and Windows (Windows Notify, tada, chimes, chord, ding, notify, ringin, Windows Background).
-- Settings sync: VS Code settings are written to `~/.claude/hooks/claude-notifier-config.json` and picked up by hook scripts at runtime.
-
-## [1.0.0] - 2026-02-20
+- Hooks run under Node (`hook/*.js`, one shared implementation) instead of PowerShell. They
+  take ~60 ms instead of ~500 ms, and the terminal fallback plays sounds detached, so Claude
+  Code never waits for a sound.
+- The old `.ps1` hook paths become forwarders, so sessions started before the upgrade get
+  the fix without restarting.
+- Status bar shows `Claude · N working` while chats wait on background work (tooltip lists them).
 
 ### Added
 
-- Three distinct hooks: `Stop` (task completed), `PermissionRequest` (needs tool approval), `PreToolUse` for `AskUserQuestion` (question asked).
-- macOS and Windows support via platform-specific hook scripts (Node.js / PowerShell).
-- WSL detection: WSL sessions call `powershell.exe` for sounds and notifications.
-- Mute toggle via status bar icon or command palette (`Claude Notifier: Toggle Sound`).
-- Auto-configures `~/.claude/settings.json` on activation, cleans up on uninstall.
-- Homebrew tap support for macOS/Linux CLI install.
+- Commands: **Show Hook Log** (`~/.claude/hooks/claude-notifier/notifier.log`), **Test Notification**.
+- 66 tests, including real Claude Code 2.1.351 payloads and a regression proof that the
+  original hook rang "done" for a chat still running an agent.

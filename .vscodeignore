@@ -1,6 +1,5 @@
-src/**
-.gitignore
-tsconfig.json
+test/**
+scripts/**
+*.vsix
+.git/**
 node_modules/**
-install.sh
-uninstall.sh

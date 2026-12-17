@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Notifier 99.1.1 screenshots</title>
+<meta name="claude:search" content="Screenshots of a VS Code extension that notifies when a Claude Code chat has finished. Four steps show it staying silent while a chat's background agents still run, then naming the chat with an Open chat button when it really finishes. Before-and-after captions, white page with red accents.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;600&family=Sofia+Sans+Condensed:wght@800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#120d0b);--ink:light-dark(#111,#f3ece8);--mute:light-dark(#555,#b9aea8);--hot:light-dark(#e8380f,#ff6a45);--line:light-dark(#e6e6e6,#2e2420)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Instrument Sans",system-ui,sans-serif;overflow-x:clip}
+main{max-width:1100px;margin:0 auto;padding:28px 16px 48px}
+h1{font:800 clamp(32px,5vw,48px)/1.05 "Sofia Sans Condensed",system-ui,sans-serif;margin:0 0 8px}
+.sub{color:var(--mute);margin:0 0 24px;max-width:70ch}
+ol{list-style:none;padding:0;margin:0;display:grid;gap:22px}
+li{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:20px;align-items:center;border-top:1px solid var(--line);padding-top:22px}
+li img{width:100%;height:auto;border:1px solid var(--line);border-radius:6px;display:block}
+h2{font:800 24px/1.1 "Sofia Sans Condensed",system-ui,sans-serif;margin:0 0 8px}
+h2 b{color:var(--hot)}
+p{margin:0 0 6px}
+.was{color:var(--hot)}
+.full{margin-top:32px;border-top:1px solid var(--line);padding-top:22px}
+.full img{width:100%;height:auto;border:1px solid var(--line);border-radius:6px}
+.note{color:var(--mute);font-size:14px;margin-top:20px}
+code{font-size:14px;overflow-wrap:anywhere}
+@media(max-width:720px){li{grid-template-columns:minmax(0,1fr)}}
+</style>
+</head>
+<body>
+<main>
+<h1>It rings once per chat, when that chat is really done</h1>
+<p class="sub">Claude Notifier 99.1.1, driven by real hook calls. The pictures come from an isolated headless copy of VS Code with two demo chats, not from your window. Sounds were switched off for this run.</p>
+
+<ol id="steps"></ol>
+
+<div class="full">
+  <h2>The whole window at step 3</h2>
+  <img src="3-real-finish-rings.png" width="1920" height="1080" alt="VS Code window: a toast in the bottom right says Claude finished: Demo chat B, with an Open chat button; the status bar shows Claude · 1 working">
+  <p class="note">The banner at the top is VS Code's Restricted Mode, shown because the demo folder was never marked as trusted. Version 99.1.1 runs in Restricted Mode windows; before this fix it was switched off there.</p>
+</div>
+
+<p class="note">Local files: <code>screenshots/</code> (full windows and crops). Script that made them: <code>scripts/screenshots.js</code>.</p>
+</main>
+<script>
+{
+  const steps = [
+    { img: 'crop-1-agent-finished-no-ring.png', n: 1, t: 'One of chat A’s 3 agents reports back',
+      was: 'Before: trumpet and “Claude has finished the task.”',
+      now: 'Now: no sound, no toast. The status bar says <b>Claude · 1 working</b>.' },
+    { img: 'crop-2-tooltip.png', n: 2, t: 'Hover the status bar',
+      was: 'Before: no way to tell which chat it meant.',
+      now: 'Now: it lists each chat still working and what it is waiting on.' },
+    { img: 'crop-3-real-finish-rings.png', n: 3, t: 'Chat B really finishes',
+      was: 'Before: the same anonymous “finished”.',
+      now: 'Now: the toast names the chat, and <b>Open chat</b> brings that chat to the front. Chat A still shows as working.' },
+    { img: 'crop-4-chat-a-done.png', n: 4, t: 'Chat A’s last 2 agents finish and it writes its answer',
+      was: 'Before: this was the third ring for chat A.',
+      now: 'Now: its first and only ring. The status bar goes back to plain <b>Claude</b>.' },
+  ];
+  document.getElementById('steps').innerHTML = steps.map((s) => `
+    <li>
+      <div><h2><b>${s.n}</b> ${s.t}</h2><p class="was">${s.was}</p><p>${s.now}</p></div>
+      <img src="${s.img}" width="704" height="320" alt="Step ${s.n}: ${s.t}">
+    </li>`).join('');
+}
+</script>
+</body>
+</html>

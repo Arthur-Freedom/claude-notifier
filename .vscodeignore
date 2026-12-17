@@ -4,3 +4,4 @@ scripts/**
 .git/**
 node_modules/**
 .gitignore
+screenshots/**

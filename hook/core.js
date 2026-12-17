@@ -340,11 +340,30 @@ function liveExtensionMarkers(p, now = Date.now()) {
 }
 
 const LEGACY_CHECK_TTL_MS = 10 * 60 * 1000;
+/** A "could not tell" is asked again sooner than a real answer. */
+const LEGACY_NO_ANSWER_TTL_MS = 60 * 1000;
+/** Scan budget (1.5 s) + this must stay under the 4 s watchdog. */
+const TASKLIST_TIMEOUT_MS = 2000;
+
+/**
+ * Does this `tasklist /FO CSV /NH` output name a VS Code process?
+ * @param {string} csv e.g. `"Code.exe","36720","Console","1","339,012 K"`
+ * @param {string} [expected] image name to accept instead (tests only)
+ */
+function isVsCodeImage(csv, expected) {
+  const image = (String(csv).match(/^"([^"]+)"/m) ?? [])[1];
+  if (typeof image !== 'string') return false;
+  return expected ? image.toLowerCase() === expected.toLowerCase() : /^code(-insiders)?\.exe$/i.test(image);
+}
 
 /**
  * Is this PID really a VS Code process? Old markers have no heartbeat, so a
  * crashed window's marker plus a reused PID would otherwise look alive for
- * ever. `tasklist` costs ~1 s, so answers are cached for 10 minutes.
+ * ever. `tasklist` costs 0.5-3 s, so answers are cached for 10 minutes.
+ *
+ * When `tasklist` cannot answer (timed out under load, missing), the answer
+ * is "no", remembered for only a minute: the hook then rings a real finish
+ * itself rather than handing it to a window that may be gone.
  * @param {ReturnType<typeof pathsFor>} p
  * @param {number} pid
  */
@@ -354,20 +373,20 @@ function isVsCodeProcess(p, pid) {
   let cache = {};
   try { cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8')); } catch { /* none yet */ }
   const hit = cache[pid];
-  if (hit && Date.now() - hit.at < LEGACY_CHECK_TTL_MS) return hit.isCode;
-  let isCode = true; // if tasklist cannot answer, trust the PID check
+  if (hit && Date.now() - hit.at < (hit.noAnswer ? LEGACY_NO_ANSWER_TTL_MS : LEGACY_CHECK_TTL_MS)) return hit.isCode;
+  let entry;
   try {
-    const out = require('child_process').execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
-    const image = (out.match(/^"([^"]+)"/m) ?? [])[1];
+    const out = require('child_process').execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: TASKLIST_TIMEOUT_MS, windowsHide: true });
     // Tests name their own stand-in process; nothing else sets this.
-    const expected = process.env.CLAUDE_NOTIFIER_VSCODE_IMAGE;
-    isCode = typeof image === 'string' && (expected ? image.toLowerCase() === expected.toLowerCase() : /^code(-insiders)?\.exe$/i.test(image));
-  } catch { /* keep the PID answer */ }
+    entry = { isCode: isVsCodeImage(out, process.env.CLAUDE_NOTIFIER_VSCODE_IMAGE), at: Date.now() };
+  } catch {
+    entry = { isCode: false, noAnswer: true, at: Date.now() };
+  }
   try {
     fs.mkdirSync(p.dir, { recursive: true });
-    fs.writeFileSync(cacheFile, JSON.stringify({ ...cache, [pid]: { isCode, at: Date.now() } }));
+    fs.writeFileSync(cacheFile, JSON.stringify({ ...cache, [pid]: entry }));
   } catch { /* cache is optional */ }
-  return isCode;
+  return entry.isCode;
 }
 
 /** @param {ReturnType<typeof pathsFor>} p */
@@ -648,6 +667,7 @@ module.exports = {
   chatTitle,
   liveExtensionMarkers,
   legacyExtensionAlive,
+  isVsCodeImage,
   writeEvent,
   buildEvent,
   dispatch,

@@ -1,5 +1,19 @@
 # Changelog
 
+## [99.1.1] - 2026-12-18
+
+### Fixed
+
+- The extension was switched off in Restricted Mode windows (folders not marked as trusted):
+  no status bar item, and that window could not own its chats' notifications. It now runs
+  there too. It never reads or runs anything from the workspace.
+- Under heavy CPU load the check "is this old-version window really VS Code?" (`tasklist`)
+  could time out. The hook then assumed the window was alive and kept that guess for
+  10 minutes, so a real finish could go to a window that no longer existed and never ring.
+  A non-answer now counts as "no" (the hook rings itself) and is retried after a minute.
+  The check is capped at 2 s, so it always fits inside the hook's 4 s watchdog. This check
+  only matters until every window has reloaded onto this version.
+
 ## [99.1.0] - 2026-12-18
 
 Fork of 2.2.0. Fixes "Claude has finished the task." ringing when only one of a chat's

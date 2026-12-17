@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawnSync, execFileSync } = require('child_process');
 const install = require('../src/install');
 
 const FIX = path.join(__dirname, 'fixtures');
@@ -82,17 +82,24 @@ test('hook finishes fast (Claude Code waits for it at the end of every turn)', (
   assert.ok(logLines(dir)[0].ms < 500, `core took ${logLines(dir)[0].ms} ms`);
 });
 
-// The stand-in "old VS Code window" is this test's own node process.
-const AS_VSCODE = { CLAUDE_NOTIFIER_VSCODE_IMAGE: path.basename(process.execPath) };
+/**
+ * The stand-in "old VS Code window" is this test's own node process. Its
+ * process-name check is answered in advance ("yes, VS Code"), so the test does
+ * not depend on how fast `tasklist` is on a busy machine.
+ */
+function oldWindowAnsweredYes(root, dir) {
+  legacyMarker(root);
+  fs.writeFileSync(path.join(dir, 'legacy-check.json'), JSON.stringify({ [process.pid]: { isCode: true, at: Date.now() } }));
+}
 
 test('old extension window still running: it is only told about real finishes', () => {
   const { root, dir } = hooksRoot();
-  legacyMarker(root);
+  oldWindowAnsweredYes(root, dir);
   const signal = path.join(root, 'claude-signal');
-  runHook(dir, 'stop', PAUSED_FOR_AGENT, undefined, AS_VSCODE);
-  runHook(dir, 'stop', PAUSED_FOR_SHELL, undefined, AS_VSCODE);
+  runHook(dir, 'stop', PAUSED_FOR_AGENT);
+  runHook(dir, 'stop', PAUSED_FOR_SHELL);
   assert.equal(fs.existsSync(signal), false, 'no "done" while background work runs');
-  runHook(dir, 'stop', ALL_DONE, undefined, AS_VSCODE);
+  runHook(dir, 'stop', ALL_DONE);
   assert.match(fs.readFileSync(signal, 'utf8'), /^done \d+$/);
   assert.deepEqual(events(dir), [], 'no event files without the new extension');
 });
@@ -103,6 +110,39 @@ test('an old marker whose PID now belongs to another program is not mistaken for
   runHook(dir, 'stop', ALL_DONE);
   assert.equal(logLines(dir)[0].action, 'terminal fallback (dry run: sound=true popup=true)');
   assert.equal(fs.existsSync(path.join(root, 'claude-signal')), false);
+});
+
+test('reads the image name from real tasklist output', { skip: !IS_WIN && 'tasklist is Windows-only' }, () => {
+  const core = require(path.join(__dirname, '..', 'hook', 'core.js'));
+  // This process's own line, fetched with a generous timeout (busy machines).
+  const own = execFileSync('tasklist', ['/FI', `PID eq ${process.pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 30000, windowsHide: true });
+  assert.equal(core.isVsCodeImage(own), false, `node is not VS Code: ${own}`);
+  assert.equal(core.isVsCodeImage(own, path.basename(process.execPath)), true, own);
+  assert.equal(core.isVsCodeImage('"Code.exe","36720","Console","1","339,012 K"\r\n'), true);
+  assert.equal(core.isVsCodeImage('"Code - Insiders.exe","1","Console","1","1 K"'), false);
+  assert.equal(core.isVsCodeImage('"Code-Insiders.exe","1","Console","1","1 K"'), true);
+  assert.equal(core.isVsCodeImage('INFO: No tasks are running which match the specified criteria.'), false);
+  assert.equal(core.isVsCodeImage(''), false);
+});
+
+test('when the process-name check cannot answer, a real finish still rings here (and that is retried soon)', { skip: !IS_WIN && 'process-name check is Windows-only' }, () => {
+  // Under heavy load `tasklist` can time out. Guessing "old VS Code window"
+  // sent the finish to a window that may not exist, and kept that guess for
+  // 10 minutes. With no answer, ring from the hook instead.
+  const { root, dir } = hooksRoot();
+  legacyMarker(root); // alive; would count as VS Code if tasklist answered
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== 'PATH'));
+  const r = spawnSync(process.execPath, [path.join(dir, 'on-stop.js')], {
+    input: JSON.stringify(ALL_DONE),
+    env: { ...env, PATH: '', CLAUDE_NOTIFIER_DRY_RUN: '1', CLAUDE_NOTIFIER_VSCODE_IMAGE: path.basename(process.execPath) },
+    encoding: 'utf8', timeout: 15000,
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(logLines(dir)[0].action, 'terminal fallback (dry run: sound=true popup=true)');
+  assert.equal(fs.existsSync(path.join(root, 'claude-signal')), false);
+  const cache = JSON.parse(fs.readFileSync(path.join(dir, 'legacy-check.json'), 'utf8'));
+  assert.equal(cache[process.pid].isCode, false);
+  assert.equal(cache[process.pid].noAnswer, true, 'remembered as a non-answer (1 minute), not as a 10-minute "no"');
 });
 
 test('regression proof: the ORIGINAL hook rang "done" while the agent was still running', { skip: !IS_WIN && 'needs Windows PowerShell' }, () => {

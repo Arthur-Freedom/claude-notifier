@@ -44,6 +44,9 @@ finished.
   window takes it.
 - **Per chat.** One chat still working never swallows another chat's "finished". Two chats
   finishing together both notify (the old global debounce kept only one).
+- **Which chat in Claude Code's own list?** Turn on Claude Code's setting `claudeCode.newLook`
+  (user settings, then reload). Its session list then shows a dot per chat: working, needs
+  input, or finished and not opened yet. The notifier cannot draw in that list itself.
 
 ## How it decides (single source of truth: `hook/core.js` → `decideStop`)
 

@@ -6,7 +6,7 @@
  * Hooks (hook/*.js, run by Claude Code) decide what happened and drop one JSON
  * event per hook call into ~/.claude/hooks/claude-notifier/events/. Every
  * window running this extension sees the events; exactly one (the one whose
- * workspace holds the chat, see router.chooseOwner) shows each of them.
+ * workspace holds the chat, see router.chooseOwnerFor) shows each of them.
  */
 
 const vscode = require('vscode');
@@ -14,8 +14,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { exec, execFile } = require('child_process');
-const { SessionRouter, chooseOwner, describe } = require('./router');
+const { SessionRouter, chooseOwnerFor, describe } = require('./router');
 const install = require('./install');
+const { claim, release, tryUnlink } = require('./claim');
 
 const IS_WIN = process.platform === 'win32';
 const CLAUDE_DIR = path.join(os.homedir(), '.claude');
@@ -31,6 +32,12 @@ const POLL_MS = 1500;
 const EVENT_STALE_MS = 2 * 60 * 1000;
 /** Event files nobody claimed are deleted after this. */
 const EVENT_MAX_AGE_MS = 10 * 60 * 1000;
+/**
+ * A live owner window that has not taken its event after this long is taken
+ * to be hung (its extension host busy), and another window shows the event.
+ * A healthy owner takes it within one poll (1.5 s). Tests shorten it.
+ */
+const OWNER_GRACE_MS = Number(process.env.CLAUDE_NOTIFIER_OWNER_GRACE_MS) || 10 * 1000;
 const OPEN_CHAT = 'Open chat';
 /** Tests set this so nothing audible or visible leaves the process. */
 const DRY_RUN = process.env.CLAUDE_NOTIFIER_DRY_RUN === '1';
@@ -40,6 +47,8 @@ const KIND_SETTINGS = {
   finished: { key: 'taskCompleted', defaultSound: 'Hero' },
   question: { key: 'asksQuestion', defaultSound: 'Funk' },
   permission: { key: 'needsPermission', defaultSound: 'Glass' },
+  // A turn that ended on an API error: the chat stopped, so it sounds like a finish.
+  stopped: { key: 'taskCompleted', defaultSound: 'Hero' },
 };
 
 /** @type {any} hook/core.js, loaded from this extension's own bundle */
@@ -54,8 +63,16 @@ let output;
 let watcher = null;
 /** @type {NodeJS.Timeout[]} */
 const intervals = [];
-/** Event files this window has already looked at. */
+/** Event files this window is done with (handled, or unreadable). */
 const seen = new Set();
+/**
+ * Event files left for another window: when this window first left each one.
+ * The owner is chosen again on every drain, so an event whose owner closed or
+ * reloaded goes to a live window; one still not taken after OWNER_GRACE_MS
+ * (owner hung) is taken here.
+ * @type {Map<string, number>}
+ */
+const leftFor = new Map();
 let draining = false;
 let drainAgain = false;
 
@@ -66,13 +83,18 @@ function log(msg) {
 
 /** @type {string} */
 let extensionPath = '';
+/** This extension's version (package.json); stamps the hook files it installs. */
+let extensionVersion = '';
 let nodeMissing = false;
 /** Last hook-setup problem shown to the user, so the heartbeat does not repeat it. */
 let lastSetupWarning = '';
+/** Last note about hook files not copied, so the heartbeat logs it once. */
+let lastCopyNote = '';
 
 /** @param {vscode.ExtensionContext} context */
 function activate(context) {
   extensionPath = context.extensionPath;
+  extensionVersion = readOwnVersion();
   output = vscode.window.createOutputChannel('Claude Notifier');
   context.subscriptions.push(output);
   core = require(path.join(extensionPath, 'hook', 'core.js'));
@@ -130,6 +152,15 @@ function heartbeat() {
   updateStatusBar();
 }
 
+function readOwnVersion() {
+  try {
+    return String(JSON.parse(fs.readFileSync(path.join(extensionPath, 'package.json'), 'utf8')).version ?? '');
+  } catch (e) {
+    log(`could not read this extension's version: ${e}`);
+    return '';
+  }
+}
+
 /** @param {boolean} periodic */
 function setUpHooks(periodic) {
   const r = install.installHooks({
@@ -137,6 +168,7 @@ function setUpHooks(periodic) {
     hookDir: HOOK_DIR,
     hooksRoot: HOOKS_ROOT,
     settingsFile: SETTINGS_FILE,
+    version: extensionVersion,
   });
   const changed = r.copied.length > 0 || r.forwarders.length > 0 || r.settings.changed;
   if (!periodic || changed) {
@@ -144,6 +176,7 @@ function setUpHooks(periodic) {
     log(periodic ? `restored ${what} (something had removed them)` : what);
     if (periodic) core.appendLog(core.pathsFor(HOOK_DIR), { source: 'extension', window: process.pid, action: `restored ${what}` });
   }
+  logCopyNote(r);
   if (r.settings.error) {
     log(`settings.json: ${r.settings.error}`);
     if (r.settings.error !== lastSetupWarning) {
@@ -153,10 +186,32 @@ function setUpHooks(periodic) {
   } else {
     lastSetupWarning = '';
   }
-  if (!core.legacyExtensionAlive(core.pathsFor(HOOK_DIR))) {
+  const paths = core.pathsFor(HOOK_DIR);
+  if (core.legacyMarkerAlive(paths)) {
+    // A window still runs the old version: keep its shutdown from stripping
+    // the hooks (or, mid-write, rewriting settings.json as "{}").
+    if (core.holdOffLegacyTeardown(paths)) log('an old Claude Notifier window is still running; its shutdown teardown is held off');
+  } else {
+    // Judged by process liveness only: a `tasklist` timeout must never
+    // delete a live old window's marker.
     const removed = install.removeLegacyLeftovers(HOOKS_ROOT);
     if (removed.length) log(`removed old leftovers: ${removed.join(', ')}`);
   }
+}
+
+/**
+ * Hook files this window left alone: a newer version installed them (this
+ * window has not been reloaded since an update), or its bundle lacks them.
+ * Logged when that changes, not every heartbeat.
+ * @param {{skipped: string[], missing: string[], installedVersion: string}} r
+ */
+function logCopyNote(r) {
+  const note = [
+    r.skipped.length ? `hooks: not copied [${r.skipped.join(', ')}]: version ${r.installedVersion} is installed and this window runs ${extensionVersion}; reload this window to update it` : '',
+    r.missing.length ? `hooks: missing from this extension's bundle: [${r.missing.join(', ')}]` : '',
+  ].filter(Boolean).join('; ');
+  if (note && note !== lastCopyNote) log(note);
+  lastCopyNote = note;
 }
 
 /** Markers of windows whose process is gone (crashes). Hung-but-alive ones stay. */
@@ -248,6 +303,7 @@ function drainOnce() {
   try { names = fs.readdirSync(dir); } catch { return; }
   const present = new Set(names);
   for (const name of seen) if (!present.has(name)) seen.delete(name);
+  for (const name of leftFor.keys()) if (!present.has(name)) leftFor.delete(name);
   const now = Date.now();
   const instances = core.liveExtensionMarkers(core.pathsFor(HOOK_DIR), now);
   for (const name of names.sort()) {
@@ -267,21 +323,22 @@ function drainOnce() {
  */
 function handleEventFile(dir, name, now, instances) {
   const file = path.join(dir, name);
-  if (!name.endsWith('.json') || seen.has(name)) {
-    if (removeIfOlderThan(file, EVENT_MAX_AGE_MS, now)) audit({ action: `removed unclaimed event ${name}` });
+  // Anything this old: an event nobody took, a .tmp the hook never renamed, or
+  // a .claim lock whose window died between claiming and removing the event.
+  if (removeIfOlderThan(file, EVENT_MAX_AGE_MS, now)) {
+    audit({ action: `removed leftover event file ${name}` });
     return;
   }
+  if (!name.endsWith('.json') || seen.has(name)) return;
+  const event = readEvent(file, name);
+  if (!event || !shouldTake(name, event, now, instances)) return;
+  const lock = claim(file, log);
+  if (!lock) return;
   seen.add(name);
-  let event;
-  try {
-    event = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (e) {
-    log(`unreadable event ${name}: ${e}`);
-    return;
-  }
-  const owner = chooseOwner(event.cwd ?? '', instances);
-  if (owner !== null && owner !== process.pid) return;
-  tryUnlink(file);
+  leftFor.delete(name);
+  // Event files are never rewritten (unique name, renamed in whole), so the
+  // copy read above is the one claimed.
+  release(file, lock);
   if (now - Number(event.ts) > EVENT_STALE_MS) {
     const age = Math.round((now - Number(event.ts)) / 1000);
     log(`dropped stale ${event.kind} for "${event.title}" (${age} s old)`);
@@ -290,6 +347,53 @@ function handleEventFile(dir, name, now, instances) {
   }
   log(`${event.kind}: "${event.title}" (${event.reason ?? ''})`);
   router.handle(event);
+}
+
+/**
+ * The parsed event, or null: gone (another window claimed it), not JSON (no
+ * window can show it; the 10-minute cleanup removes it), or briefly unreadable
+ * (e.g. a virus scan holds it; tried again on the next drain).
+ * @param {string} file @param {string} name
+ */
+function readEvent(file, name) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    const code = /** @type {any} */ (e)?.code;
+    if (code !== 'ENOENT') log(`could not read event ${name} (will retry): ${e}`);
+    return null;
+  }
+  try {
+    const event = JSON.parse(raw);
+    if (event && typeof event === 'object') return event;
+    throw new Error('not a JSON object');
+  } catch (e) {
+    seen.add(name);
+    log(`unreadable event ${name}: ${e}`);
+    return null;
+  }
+}
+
+/**
+ * Whether this window shows the event now. Chosen again on every drain from
+ * the windows alive right now: a window that closed or reloaded since is no
+ * longer a candidate. A live owner that has not taken it within
+ * OWNER_GRACE_MS of this window first leaving it is taken to be hung.
+ * @param {string} name @param {any} event @param {number} now
+ * @param {{pid: number, folders: string[]}[]} instances
+ */
+function shouldTake(name, event, now, instances) {
+  const owner = chooseOwnerFor(event, instances);
+  if (owner === null || owner === process.pid) return true;
+  const since = leftFor.get(name);
+  if (since === undefined) {
+    leftFor.set(name, now);
+    return false;
+  }
+  if (now - since < OWNER_GRACE_MS) return false;
+  log(`window ${owner} has not taken ${event.kind} for "${event.title}" in ${Math.round((now - since) / 1000)} s; showing it here`);
+  return true;
 }
 
 /** What the extension did, appended to the same notifier.log the hooks write. */
@@ -308,11 +412,6 @@ function removeIfOlderThan(file, maxAge, now) {
     }
   } catch { /* gone */ }
   return false;
-}
-
-/** @param {string} file */
-function tryUnlink(file) {
-  try { fs.unlinkSync(file); } catch { /* another window took it */ }
 }
 
 // ---------------------------------------------------------------------------
@@ -372,7 +471,11 @@ function powershell(what, ps) {
 /** @param {string} sessionId */
 async function openChat(sessionId) {
   try {
-    await vscode.commands.executeCommand('claude-vscode.editor.open', sessionId);
+    // The call Claude Code makes from its own session list. With the session id
+    // alone, Claude Code takes it for a user command: it always opens an editor
+    // tab and rewrites the user's claudeCode.preferredLocation to "panel".
+    // (Claude Code's own command; the test harness cannot check its behaviour.)
+    await vscode.commands.executeCommand('claude-vscode.editor.open', sessionId, undefined, undefined, undefined, undefined, { programmatic: 'honor-preferred-location' });
   } catch (e) {
     log(`open chat ${sessionId} failed: ${e}`);
     vscode.window.showWarningMessage(`Claude Notifier could not open that chat: ${e}`);
@@ -387,7 +490,8 @@ function playLocalSound(soundName, kind) {
     return;
   }
   if (IS_WIN) {
-    powershell('sound', `$s='${soundPath.replace(/'/g, "''")}'; if(Test-Path $s){(New-Object Media.SoundPlayer $s).PlaySync()}else{[console]::Beep(800,300)}`);
+    // Text never goes into PowerShell source as-is (see core.psLiteral).
+    powershell('sound', core.windowsNotifyScript({ soundPath, heading: '', body: '', wantSound: true, wantPopup: false }));
   } else {
     execFile('afplay', [soundPath], { timeout: 15000 }, (err) => { if (err) log(`sound failed: ${err.message}`); });
   }
@@ -400,8 +504,9 @@ function showOsBalloon(heading, body) {
     return;
   }
   if (IS_WIN) {
-    const q = (/** @type {string} */ s) => s.replace(/'/g, "''");
-    powershell('balloon', `Add-Type -AssemblyName System.Windows.Forms; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::Information; $n.Visible=$true; $n.ShowBalloonTip(4000,'${q(heading)}','${q(body)}',[System.Windows.Forms.ToolTipIcon]::None); Start-Sleep -Milliseconds 4500; $n.Dispose()`);
+    // Chat titles are free text; PowerShell also ends '...' at ‘ ’ ‚ ‛. The
+    // shared script carries them as base64 (core.psLiteral), never as source.
+    powershell('balloon', core.windowsNotifyScript({ soundPath: '', heading, body, wantSound: false, wantPopup: true }));
   } else {
     const esc = (/** @type {string} */ s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
     execFile('osascript', ['-e', `display notification "${esc(body)}" with title "${esc(heading)}"`], (err) => { if (err) log(`notification failed: ${err.message}`); });

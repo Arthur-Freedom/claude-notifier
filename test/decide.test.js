@@ -109,8 +109,12 @@ test('older Claude Code without background_tasks behaves like the original notif
   assert.match(d.reason, /no background_tasks/);
 });
 
-test('stop_hook_active is skipped, as before', () => {
-  assert.equal(core.decideStop({ stop_hook_active: true, background_tasks: [] }, null).verdict, 'skip');
+test('stop_hook_active is decided like any Stop: the end of a /goal run still rings', () => {
+  // Claude Code sets stop_hook_active on the Stop that follows a blocking
+  // Stop hook (e.g. /goal not yet met). That Stop is the run's real end.
+  assert.equal(core.decideStop({ stop_hook_active: true, background_tasks: [] }, trusted()).verdict, 'finished');
+  const busy = core.decideStop({ stop_hook_active: true, background_tasks: [{ id: 'a', type: 'subagent', status: 'running' }] }, trusted('a'));
+  assert.equal(busy.verdict, 'working');
 });
 
 test('if the transcript cannot be read: agents still hold back, shells lean towards notifying', () => {
@@ -173,5 +177,70 @@ test('a turn the chat started itself still rings past an old dev server', () => 
 
 test('a wake-up turn proven by the transcript holds agents back even when the user\'s prompt was not found', () => {
   const d = core.decideStop({ background_tasks: oldAgents }, { freshIds: new Set(), foundHumanPrompt: false, turnStart: 'wake' });
+  assert.equal(d.verdict, 'working');
+});
+
+// --- Task kinds from Claude Code 2.1.351's own enum (audit 2026-12-18) -----
+
+test('Claude Code housekeeping tasks (memory, dream, auto-mode scan) never hold a chat back or get named', () => {
+  for (const type of ['dream', 'post_turn_memory', 'auto_mode_scan']) {
+    const d = core.decideStop({ background_tasks: [{ id: 'h', type, status: 'running' }] }, { ...trusted('h'), turnStart: 'wake' });
+    assert.equal(d.verdict, 'finished', type);
+    assert.equal(d.reason, 'finished', type);
+  }
+});
+
+test('raw monitor kinds are monitors, not agents', () => {
+  for (const type of ['monitor_mcp', 'monitor_ws']) {
+    const d = core.decideStop({ background_tasks: [{ id: 'm', type, status: 'running' }] }, { ...trusted('other'), turnStart: 'wake' });
+    assert.equal(d.verdict, 'finished', type);
+    assert.equal(d.oldShells.length, 1, type);
+  }
+});
+
+// --- Shells that never end (missed-ring audit, 3,699 real Stops) -----------
+// A dev server or watcher started for the request runs until someone stops
+// it, so it never wakes the chat: holding the ring back for it meant the
+// chat's real finish was never announced (23 misses, gaps up to 9.5 h).
+
+const shell = (description, command) => ({ id: 's', type: 'shell', status: 'running', description, command });
+const forThisRequest = { ...trusted('s'), turnStart: 'human' };
+
+test('a dev server or watcher started for this request does not hold the ring back', () => {
+  const openEnded = [
+    shell('Start Next.js dev server (web)', 'cd web && npm run dev -- -p 3018'),
+    shell('Start server (background)', 'cd D:/x/app && node bin/app.js serve'),
+    shell('Serve dashboard static files on 8137', 'cd /c/x/dashboard && python -m http.server 8137'),
+    shell('Restart self-refreshing capture', 'cd D:/x/backend && node capture.js'),
+    shell('Run /api/health + disk probe every 15 s in background', '& "C:\\x\\probe.ps1"'),
+    shell('Start gateway (local engine, 5s flush)', 'ENGINE_TIER=pro node gateway.js'),
+    shell('Tail the server log', 'tail -f server.log'),
+    shell('Start the preview', 'vite preview --port 4173'),
+  ];
+  for (const t of openEnded) {
+    const d = core.decideStop({ background_tasks: [t] }, forThisRequest);
+    assert.equal(d.verdict, 'finished', t.description);
+    assert.equal(d.freshShells.length, 0, t.description);
+    assert.equal(d.oldShells.length, 1, t.description);
+  }
+});
+
+test('finite jobs that look like servers or loops still hold the ring back', () => {
+  const finite = [
+    shell("Wait for the archive's search server to answer again", 'bash probe-then-backtest.sh'),
+    shell('Run the full restart of web server and scraper', 'bash restart-all.sh'),
+    shell('Recheck standings every 5 minutes until all are back', 'bash recheck.sh'),
+    shell('Watch the CI run', 'gh run watch 123 --exit-status'),
+    shell('Run the test suite', 'npm test'),
+    shell('Build the site', 'npm run build'),
+  ];
+  for (const t of finite) {
+    const d = core.decideStop({ background_tasks: [t] }, forThisRequest);
+    assert.equal(d.verdict, 'working', t.description);
+  }
+});
+
+test('monitors started for this request keep holding the ring back (measured: 3 misses vs 13 false rings)', () => {
+  const d = core.decideStop({ background_tasks: [{ id: 's', type: 'monitor', status: 'running', description: 'Watch deploy', command: 'tail -f deploy.log' }] }, forThisRequest);
   assert.equal(d.verdict, 'working');
 });

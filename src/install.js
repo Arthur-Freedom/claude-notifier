@@ -19,21 +19,30 @@
 const fs = require('fs');
 const path = require('path');
 
-const HOOK_FILES = ['core.js', 'on-stop.js', 'on-permission.js', 'on-question.js'];
+/**
+ * Copied into ~/.claude/hooks/claude-notifier/. confirm.js is not a settings.json
+ * hook: the Stop hook starts it (detached) to wait before ringing.
+ */
+const HOOK_FILES = ['core.js', 'on-stop.js', 'on-stop-failure.js', 'on-permission.js', 'on-question.js', 'confirm.js'];
+/** Next to the installed hooks: the extension version that copied them. */
+const VERSION_FILE = 'version';
+/** legacy: the old PowerShell script name that forwards to this hook (none for new hooks). */
 const HOOK_SPECS = [
   { event: 'Stop', file: 'on-stop.js', legacy: 'claude-notifier-on-stop' },
+  // Runs instead of Stop when a turn ends on an API error (Claude Code >= 2.1.x).
+  { event: 'StopFailure', file: 'on-stop-failure.js', legacy: '' },
   { event: 'PermissionRequest', file: 'on-permission.js', legacy: 'claude-notifier-on-permission' },
   { event: 'PreToolUse', file: 'on-question.js', legacy: 'claude-notifier-on-question', matcher: 'AskUserQuestion' },
 ];
-/** Hook events the original extension ever wrote entries for. */
-const NOTIFIER_EVENT_TYPES = ['Stop', 'PermissionRequest', 'PreToolUse', 'Notification', 'SubagentStop'];
+/** Hook events this extension (old or new) ever wrote entries for. */
+const NOTIFIER_EVENT_TYPES = ['Stop', 'StopFailure', 'PermissionRequest', 'PreToolUse', 'Notification', 'SubagentStop'];
 const HOOK_TIMEOUT_SECONDS = 15;
 /**
  * Exactly the hook scripts this extension (old or new) installs. Matching the
  * bare word "claude-notifier" would also catch unrelated hooks, e.g. anything
  * run from a checkout of this very project.
  */
-const NOTIFIER_COMMAND = /[\\/]\.claude[\\/]hooks[\\/](claude-notifier[\\/]on-(stop|permission|question)\.js|claude-notifier-on-(stop|permission|question|notification)\.(ps1|js|sh))\b/i;
+const NOTIFIER_COMMAND = /[\\/]\.claude[\\/]hooks[\\/](claude-notifier[\\/]on-(stop|stop-failure|permission|question)\.js|claude-notifier-on-(stop|permission|question|notification)\.(ps1|js|sh))\b/i;
 
 /** @param {string} p */
 function forward(p) {
@@ -85,12 +94,15 @@ function withNotifierHooks(settings, hookDir) {
   if (!next.hooks || typeof next.hooks !== 'object' || Array.isArray(next.hooks)) next.hooks = {};
   /** @type {Record<string, number>} */
   const slot = {};
+  /** Hook arrays this call emptied; arrays that were already empty are not ours to tidy. */
+  const emptied = new Set();
   for (const type of NOTIFIER_EVENT_TYPES) {
     const list = next.hooks[type];
     if (!Array.isArray(list)) continue;
     const at = list.findIndex(isNotifierEntry);
     if (at !== -1) slot[type] = at;
     next.hooks[type] = list.map(stripNotifierHooks).filter((e) => e !== null);
+    if (list.length > 0 && next.hooks[type].length === 0) emptied.add(type);
   }
   for (const spec of HOOK_SPECS) {
     const list = Array.isArray(next.hooks[spec.event]) ? next.hooks[spec.event] : [];
@@ -98,7 +110,7 @@ function withNotifierHooks(settings, hookDir) {
     list.splice(Math.min(at, list.length), 0, desiredEntry(spec, hookDir));
     next.hooks[spec.event] = list;
   }
-  for (const type of Object.keys(next.hooks)) {
+  for (const type of emptied) {
     if (Array.isArray(next.hooks[type]) && next.hooks[type].length === 0) delete next.hooks[type];
   }
   return next;
@@ -111,12 +123,18 @@ function withNotifierHooks(settings, hookDir) {
 function withoutNotifierHooks(settings) {
   const next = JSON.parse(JSON.stringify(settings ?? {}));
   if (!next.hooks || typeof next.hooks !== 'object') return next;
+  let removedAny = false;
   for (const type of Object.keys(next.hooks)) {
-    if (!Array.isArray(next.hooks[type])) continue;
-    next.hooks[type] = next.hooks[type].map(stripNotifierHooks).filter((/** @type {any} */ e) => e !== null);
-    if (next.hooks[type].length === 0) delete next.hooks[type];
+    const list = next.hooks[type];
+    if (!Array.isArray(list)) continue;
+    next.hooks[type] = list.map(stripNotifierHooks).filter((/** @type {any} */ e) => e !== null);
+    // Only arrays this call emptied go; an array that was already empty stays.
+    if (list.length > 0 && next.hooks[type].length === 0) {
+      delete next.hooks[type];
+      removedAny = true;
+    }
   }
-  if (Object.keys(next.hooks).length === 0) delete next.hooks;
+  if (removedAny && Object.keys(next.hooks).length === 0) delete next.hooks;
   return next;
 }
 
@@ -206,25 +224,87 @@ function updateSettings(settingsFile, hookDir, transform = withNotifierHooks) {
 }
 
 /**
+ * Numeric order of two "x.y.z" versions (anything after - or + is ignored), so
+ * 99.10.0 is newer than 99.9.0. Returns -1, 0 or 1.
+ * @param {string} a @param {string} b
+ */
+function compareVersions(a, b) {
+  const parts = (/** @type {string} */ v) => String(v).trim().split(/[-+]/)[0].split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const x = parts(a);
+  const y = parts(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0);
+    if (d) return Math.sign(d);
+  }
+  return 0;
+}
+
+/** The version stamp next to the installed hooks; '' when missing or not a version. @param {string} hookDir */
+function installedHookVersion(hookDir) {
+  try {
+    const v = fs.readFileSync(path.join(hookDir, VERSION_FILE), 'utf8').trim();
+    return /^\d+(\.\d+)*([-+].*)?$/.test(v) ? v : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
  * Copy the bundled hook scripts into ~/.claude/hooks/claude-notifier/ when
- * they differ. Returns the names that were (re)written.
+ * they differ, and stamp them with this extension's version.
+ *
+ * Never downgrades: windows not yet reloaded after an update still run the
+ * old version, and each window re-checks every minute. Without the stamp an
+ * old and a new window put their own hooks back in turn, every minute. A
+ * missing stamp counts as older. Without a version (tests), files are copied
+ * as before and the stamp is left alone.
+ *
+ * A file missing from the bundle is skipped and reported, never thrown: one
+ * absent file must not stop the others, or the settings.json update after it.
  * @param {string} srcDir
  * @param {string} hookDir
+ * @param {string} [version] this extension's version (package.json)
+ * @returns {{copied: string[], skipped: string[], missing: string[], installedVersion: string}}
+ *   skipped: files that differ but were left, because a newer version installed them
  */
-function copyHookFiles(srcDir, hookDir) {
+function copyHookFiles(srcDir, hookDir, version = '') {
   fs.mkdirSync(hookDir, { recursive: true });
-  const written = [];
+  const installedVersion = installedHookVersion(hookDir);
+  const stamp = path.join(hookDir, VERSION_FILE);
+  /** A window on a newer version owns the hooks (read fresh: windows copy at the same time). */
+  const newerOwnsThem = () => {
+    const now = installedHookVersion(hookDir);
+    return !!version && !!now && compareVersions(version, now) < 0;
+  };
+  const newerInstalled = newerOwnsThem();
+  // Claim before copying: an older window copying at this moment sees the
+  // stamp at its next file and stops. If this run is cut short, the next run
+  // (same version) copies whatever still differs.
+  if (version && !newerInstalled && installedVersion !== version && !newerOwnsThem()) writeAtomic(stamp, `${version}\n`);
+  const copied = [];
+  const skipped = [];
+  const missing = [];
   for (const name of HOOK_FILES) {
-    const src = fs.readFileSync(path.join(srcDir, name), 'utf8');
+    let src;
+    try {
+      src = fs.readFileSync(path.join(srcDir, name), 'utf8');
+    } catch (e) {
+      if (/** @type {any} */ (e).code !== 'ENOENT') throw e;
+      missing.push(name);
+      continue;
+    }
     const dest = path.join(hookDir, name);
     let cur = null;
     try { cur = fs.readFileSync(dest, 'utf8'); } catch { /* new */ }
-    if (cur !== src) {
-      writeAtomic(dest, src);
-      written.push(name);
+    if (cur === src) continue;
+    if (newerInstalled || newerOwnsThem()) {
+      skipped.push(name);
+      continue;
     }
+    writeAtomic(dest, src);
+    copied.push(name);
   }
-  return written;
+  return { copied, skipped, missing, installedVersion };
 }
 
 /**
@@ -263,6 +343,7 @@ function writeLegacyForwarders(hooksRoot, platform = process.platform) {
   const ext = platform === 'win32' ? 'ps1' : 'js';
   const written = [];
   for (const spec of HOOK_SPECS) {
+    if (!spec.legacy) continue;
     const dest = path.join(hooksRoot, `${spec.legacy}.${ext}`);
     const content = legacyForwarder(spec.file, ext);
     let cur = null;
@@ -278,16 +359,17 @@ function writeLegacyForwarders(hooksRoot, platform = process.platform) {
 /**
  * Full install, run on every activation. Idempotent; touches nothing that is
  * already right.
- * @param {{bundledHookDir: string, hookDir: string, hooksRoot: string, settingsFile: string, platform?: NodeJS.Platform}} o
+ * @param {{bundledHookDir: string, hookDir: string, hooksRoot: string, settingsFile: string, platform?: NodeJS.Platform, version?: string}} o
+ *   version: this extension's version; hook files are never replaced by an older one
  */
 function installHooks(o) {
-  const copied = copyHookFiles(o.bundledHookDir, o.hookDir);
+  const { copied, skipped, missing, installedVersion } = copyHookFiles(o.bundledHookDir, o.hookDir, o.version);
   const forwarders = writeLegacyForwarders(o.hooksRoot, o.platform);
   // Carry over a mute set with the old extension.
   const legacyMuted = path.join(o.hooksRoot, 'claude-notifier-muted');
   if (fs.existsSync(legacyMuted) && !fs.existsSync(path.join(o.hookDir, 'muted'))) fs.writeFileSync(path.join(o.hookDir, 'muted'), '');
   const settings = updateSettings(o.settingsFile, o.hookDir);
-  return { copied, forwarders, settings };
+  return { copied, skipped, missing, installedVersion, forwarders, settings };
 }
 
 /**
@@ -309,6 +391,9 @@ function removeLegacyLeftovers(hooksRoot) {
 module.exports = {
   HOOK_FILES,
   HOOK_SPECS,
+  VERSION_FILE,
+  compareVersions,
+  installedHookVersion,
   hookCommand,
   isNotifierHook,
   isNotifierEntry,

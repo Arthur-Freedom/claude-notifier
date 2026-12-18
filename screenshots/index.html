@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Claude Notifier screenshots</title>
-<meta name="claude:search" content="Screenshots of a VS Code extension that notifies when a Claude Code chat has finished. Seven steps across two demo scenarios show it staying silent while a chat's background agents still run, including agents from an earlier message reporting back, and naming the chat with an Open chat button when it really finishes. Before-and-after captions, white page with red accents.">
+<meta name="claude:search" content="Screenshots of a VS Code extension that notifies when a Claude Code chat has finished. Eleven steps across demo scenarios show it staying silent while a chat's background agents still run or a /goal is not yet met, naming the chat with an Open chat button when it really finishes, and saying when a chat stopped on an API error such as a rate limit. Before-and-after captions, white page with red accents.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;600&family=Sofia+Sans+Condensed:wght@800&display=swap" rel="stylesheet">
 <style>
@@ -26,13 +26,19 @@ p{margin:0 0 6px}
 .full{margin-top:32px;border-top:1px solid var(--line);padding-top:22px}
 .note{color:var(--mute);font-size:14px;margin-top:14px}
 code{font-size:14px;overflow-wrap:anywhere}
+table{border-collapse:collapse;margin:10px 0 6px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:6px 14px 6px 0;border-bottom:1px solid var(--line)}
+th:first-child,td:first-child{text-align:left}
+th{font-weight:600;color:var(--mute);font-size:14px}
+td b{color:var(--hot)}
+.scroll{overflow-x:auto}
 @media(max-width:720px){li{grid-template-columns:minmax(0,1fr)}}
 </style>
 </head>
 <body>
 <main>
 <h1>It rings once per chat, when that chat is really done</h1>
-<p class="sub">Claude Notifier, driven by real hook calls. The pictures come from an isolated headless copy of VS Code with demo chats, not from your window, and were taken with 99.1.2. The current 99.1.3 changes nothing on screen; it reads transcripts more accurately. Sounds were switched off for this run.</p>
+<p class="sub">Claude Notifier 99.2.0, driven by real hook calls. The pictures come from an isolated headless copy of VS Code with demo chats, not from your window. Sounds were switched off for this run. A finish now rings only after the chat has stayed quiet: 15 s in real use, 2 s in this demo.</p>
 
 <h2>Agents started for your message</h2>
 <ol id="one"></ol>
@@ -40,6 +46,19 @@ code{font-size:14px;overflow-wrap:anywhere}
 <h2>Agents from an earlier message (the case found live)</h2>
 <p class="sub">You start research with 3 agents, then ask “how is it going?” while they run. Each agent that reports back wakes the chat. Before this fix, every one of those wake-ups rang.</p>
 <ol id="two"></ol>
+
+<h2>New in 99.2.0</h2>
+<p class="sub">Four cases that used to ring wrongly, or not at all.</p>
+<ol id="three"></ol>
+
+<h2>Measured on your real chats</h2>
+<p class="sub">Each version replayed on 3,898 real turn ends from the 326 chats you used in December 2026, judged by what came next.</p>
+<div class="scroll"><table>
+  <tr><th>Version</th><th>Rang, then the chat woke itself (false)</th><th>Rang, then you typed</th><th>Not rung, you typed within the wait</th></tr>
+  <tr><td>99.1.3</td><td>196</td><td>2,181</td><td>0</td></tr>
+  <tr><td>99.2.0</td><td><b>109</b></td><td>1,939</td><td>255</td></tr>
+</table></div>
+<p class="note">The 255 are all you typing or running a command within the 15 s wait, so you were at the chat anyway. December-dated turn ends alone: 65 false rings before, 28 now. A finish now rings a median 17.6 s after the last reply.</p>
 
 <div class="full">
   <h3>The whole window at step 3</h3>
@@ -76,6 +95,20 @@ code{font-size:14px;overflow-wrap:anywhere}
       was: 'Before: the third ring since your question.',
       now: 'Now: the one ring that means done.' },
   ];
+  const three = [
+    { img: 'crop-8-stopped-on-rate-limit.png', n: 8, t: 'A turn ends on a rate limit',
+      was: 'Before: silence. Claude Code runs a different hook (StopFailure) when a turn ends on an API error.',
+      now: 'Now: <b>Claude stopped on an error</b>, naming the chat and the error, with <b>Open chat</b>.' },
+    { img: 'crop-9-goal-not-met-no-ring.png', n: 9, t: '/goal: the check says “not met yet”',
+      was: 'Before: it rang here, when the goal’s first turn ended, although Claude went on.',
+      now: 'Now: no sound, no toast. The ring waits for the goal’s verdict, and “not met” means Claude goes on.' },
+    { img: 'crop-10-goal-met-rings.png', n: 10, t: '/goal: the check says “met”',
+      was: 'Before: usually silent at the real end (that Stop was skipped).',
+      now: 'Now: it rings as soon as the verdict lands.' },
+    { img: 'crop-11-dev-server-left-running-rings.png', n: 11, t: 'Claude started a dev server for you and answered',
+      was: 'Before: no ring at all, ever: the server never ends, so the chat looked busy for good.',
+      now: 'Now: it rings. A dev server or watcher is left running and no longer holds the finish back.' },
+  ];
   const row = (s) => `
     <li>
       <div><h3><b>${s.n}</b> ${s.t}</h3><p class="was">${s.was}</p><p>${s.now}</p></div>
@@ -83,6 +116,7 @@ code{font-size:14px;overflow-wrap:anywhere}
     </li>`;
   document.getElementById('one').innerHTML = one.map(row).join('');
   document.getElementById('two').innerHTML = two.map(row).join('');
+  document.getElementById('three').innerHTML = three.map(row).join('');
 }
 </script>
 </body>

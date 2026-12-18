@@ -1,5 +1,94 @@
 # Changelog
 
+## [99.2.0] - 2026-12-18
+
+### Fixed
+
+- **A finish rings only once the chat has stayed quiet for 15 s.** Many false rings were chats
+  that "finished" and went on within seconds:
+  - a background report queued while the last reply was still being written;
+  - `/goal` (or another Stop hook) making Claude continue;
+  - an automatic retry.
+
+  The Stop hook now starts a small hidden process (`hook/confirm.js`). It watches the
+  transcript and rings only if no new turn starts. Claude Code does not wait for it.
+  - It waits up to 60 s when something is known to be coming: a `/goal` verdict, or a report
+    already queued when the turn ended.
+  - It also waits for the chat's Stop hooks to finish (up to 30 s). Claude Code records a
+    summary once they have all run, and a `/goal` verdict always comes before it (1,128
+    December Stops, no exception). So a goal set megabytes back in the transcript is still
+    caught, and a goal that was not checked at this Stop no longer holds the ring for 60 s.
+    It waits only if the chat's previous Stop recorded a summary.
+  - A met or impossible goal rings as soon as the verdict lands. "Not met" stays quiet,
+    because Claude goes on.
+  - Questions and permission requests still ring at once.
+  - Replayed on 3,898 real Stops in 326 transcripts from December 2026, with the real
+    `core.js` deciding: false rings 196 → 109 (December-dated Stops: 65 → 28). No ring you
+    needed was lost. The 255 Stops no longer rung are all you typing or running a command
+    within the wait, so you were at the chat (6 of them are messages from another Claude
+    Desktop session that the labels count as typing). A ring now comes a median 17.6 s after
+    the turn's last reply (it was 2.6 s).
+- **`/goal` runs** rang when the goal's first turn ended, although Claude went on, and usually
+  stayed silent at the real end: every later Stop of the run has `stop_hook_active` set, and
+  those were skipped. Each Stop is now judged like any other, then waits for the goal's
+  verdict.
+- **A turn that ends on an API error** (rate limit, server error, signed out, reply too long)
+  ran Claude Code's `StopFailure` hook instead of `Stop`, so nothing rang. December had 61
+  such endings, 45 of them rate limits. Now it rings **Claude stopped: \<chat\>**, naming the
+  error.
+- **Dev servers and watchers no longer hold a finish back for good.** A shell that never ends
+  by itself held the ring forever when started for your request: `npm run dev`, `vite`,
+  `uvicorn`, `tail -f`, `while true` loops, "Start the server". This hit 23 real chats, with
+  gaps of up to 9.5 hours. They are now named as left running. Finite look-alikes still hold:
+  "wait for the server", "… until …", "… then …". Monitors are unchanged.
+- **Agents you message with SendMessage** (revived, or still running) now count as working
+  for the request that messaged them. Before, one chat rang "finished" while 5 revived agents
+  ran.
+- **Who started a turn** now comes from the turn's own `turnOrigin` field. It is the same on
+  every entry of a turn (checked on 857 real turns). More automated origins count as the chat
+  waking itself: coordinator, plugin, observer, auto-continuation, and /loop wake-ups.
+- **Claude Code's housekeeping tasks** (memory consolidation, auto-mode scan) never hold a
+  ring back.
+- **Chat titles with typographic quotes** (`’`) broke the Windows balloon. PowerShell ends a
+  string at `‘ ’ ‚ ‛` too. Text now reaches PowerShell as base64.
+- **Permission and question hooks** read only the transcript's end, for the chat's title.
+  Claude Code waits for them before showing its dialog, and on a long chat they read 33 MB.
+- **An old 99.0.0 window reloading no longer strips the hooks.** While such a window runs,
+  the hook lists VS Code's main process in the old marker folder. The old shutdown then skips
+  its teardown, which deleted every notifier hook and could rewrite an unreadable
+  settings.json as `{}`.
+- **Question and permission sounds** while an old 99.0.0 window runs: that window shows only a
+  toast (its PowerShell hooks used to play the sound), so the hook plays it.
+- **The right window speaks, and exactly one.**
+  - A chat is shown by the window holding the folder it was launched in (from Claude Code's
+    session registry), even after a Bash `cd` elsewhere. Before, such a chat could be
+    announced by the wrong window, or by none.
+  - An event left for another window is taken over if that window closes or reloads before
+    showing it, or hangs for 10 s. Before, it was lost.
+  - A window claims an event by creating a lock file that only one window can create, so two
+    windows can never both show it. A rename is not enough on Windows: when two windows open
+    the file at once, both renames succeed (82 of 400 raced files went to both windows; 0
+    with the lock).
+- **Open chat keeps your layout.** Claude Code's open command, called without its last
+  argument, switched your preferred chat location to the panel.
+- **Two windows on different versions** no longer overwrite each other's hook files every
+  minute. The hooks carry a `version` stamp, and an older window never writes over newer
+  hooks.
+- **Uninstall** leaves the hook files alone if it could not update settings.json (file
+  locked or invalid), so settings.json never points at deleted files. It retries 5 times.
+- **settings.json is not rewritten** just because it has an empty hook list of its own (such
+  as `"Notification": []`).
+- A chat whose Claude process has exited stops counting as working in the status bar.
+
+### Changed
+
+- The hook log has `goal` and `queuedReport` fields, and a `confirm` line for each finish
+  that says whether it rang and after how long.
+- Corrected in the docs:
+  - Claude Code picks up settings.json hook changes in running chats.
+  - The 4 s watchdog cannot interrupt the synchronous scan; Claude Code's 15 s hook timeout
+    is the real bound.
+
 ## [99.1.3] - 2026-12-18
 
 ### Fixed

@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { chooseOwner, describe, SessionRouter, WORKING_TTL_MS } = require('../src/router');
+const { chooseOwner, chooseOwnerFor, describe, SessionRouter, WORKING_TTL_MS } = require('../src/router');
 
 function fakeClock() {
   let t = 1_000_000;
@@ -131,18 +131,76 @@ test('owner: case-sensitive paths outside Windows', () => {
 
 test('messages name the chat', () => {
   assert.equal(describe(ev('finished', 'A', { title: 'Fix login bug' })).message, 'Claude finished: Fix login bug');
-  assert.equal(describe(ev('finished', 'A', { title: 'T', oldShells: [{}] })).message, 'Claude finished: T (1 background shell from earlier still running)');
+  // Leftover shells (dev servers, monitors, the per-artifact watch Claude Code
+  // keeps for hours) are noise in a notification: they never wake the chat.
+  assert.equal(describe(ev('finished', 'A', { title: 'T', oldShells: [{}] })).message, 'Claude finished: T');
   assert.equal(describe(ev('permission', 'A', { title: 'T', tool: 'Bash' })).message, 'Claude needs permission: T (Bash)');
   assert.equal(describe(ev('question', 'A', { title: 'T' })).message, 'Claude has a question: T');
   assert.deepEqual(describe(ev('finished', 'A', { title: 'T' })).heading, 'Claude finished');
 });
 
-test('leftover agents and shells are named in the finished message', () => {
+test('leftover agents are named in the finished message, leftover shells are not', () => {
   assert.equal(describe(ev('finished', 'A', { title: 'T', oldAgents: [{}, {}], oldShells: [{}] })).message,
-    'Claude finished: T (2 background agents and 1 background shell from earlier still running)');
+    'Claude finished: T (2 background agents from earlier still running)');
+});
+
+// --- A turn that ended on an API error (StopFailure) -------------------------
+
+test('an API error says the chat stopped, and why, in plain words', () => {
+  const m = (error) => describe(ev('stopped', 'A', { title: 'T', error })).message;
+  assert.equal(m('rate_limit'), 'Claude stopped on an error: T (rate limit)');
+  assert.equal(m('server_error'), 'Claude stopped on an error: T (server error)');
+  assert.equal(m('authentication_failed'), 'Claude stopped on an error: T (signed out)');
+  assert.equal(m('max_output_tokens'), 'Claude stopped on an error: T (reply too long)');
+  assert.equal(m('something_new'), 'Claude stopped on an error: T (something new)');
+  assert.equal(m(undefined), 'Claude stopped on an error: T');
+  assert.equal(describe(ev('stopped', 'A', { title: 'T' })).heading, 'Claude stopped');
+});
+
+test('a stopped chat rings once, not again on every failed wake-up, until it runs normally again', () => {
+  const { clock, shown, router } = setup();
+  router.handle(ev('working', 'A'));
+  router.handle(ev('stopped', 'A', { error: 'rate_limit' }));
+  clock.advance(2000);
+  router.handle(ev('stopped', 'A', { error: 'rate_limit' }));
+  clock.advance(2000);
+  router.handle(ev('stopped', 'B', { error: 'rate_limit' }));
+  clock.advance(2000);
+  assert.deepEqual(shown, ['stopped:chat-A', 'stopped:chat-B'], 'one per chat');
+  assert.deepEqual(router.working(), [], 'a stopped chat is not listed as working');
+  router.handle(ev('working', 'A'));
+  router.handle(ev('stopped', 'A', { error: 'rate_limit' }));
+  clock.advance(2000);
+  assert.deepEqual(shown, ['stopped:chat-A', 'stopped:chat-B', 'stopped:chat-A'], 'rings again after the chat ran normally');
 });
 
 test('owner: a window whose workspace lies inside the chat folder beats the fallback', () => {
   const instances = [{ pid: 3, folders: ['C:\\elsewhere'] }, { pid: 9, folders: ['C:\\work\\proj\\app'] }];
   assert.equal(chooseOwner('C:\\work\\proj', instances, true), 9);
+});
+
+// --- Window choice by launch folder; chats whose process ended (audit 2026-12-18)
+
+test('owner: the window the chat was launched in wins, even after Bash cd moved its cwd elsewhere', () => {
+  const instances = [{ pid: 3, folders: ['C:\\work\\a'] }, { pid: 9, folders: ['C:\\work\\b'] }];
+  // cwd drifted to a temp folder that no window holds: the launch folder decides
+  assert.equal(chooseOwnerFor({ cwd: 'D:\\tmp\\scratch', launchCwd: 'C:\\work\\b' }, instances, true), 9);
+  // cwd drifted INTO another window's folder: still the launch window
+  assert.equal(chooseOwnerFor({ cwd: 'C:\\work\\a\\sub', launchCwd: 'C:\\work\\b' }, instances, true), 9);
+  // no registry entry (terminal chat, older Claude Code): the cwd rule as before
+  assert.equal(chooseOwnerFor({ cwd: 'C:\\work\\a\\sub', launchCwd: '' }, instances, true), 3);
+  // a launch folder no window holds falls back to the cwd rule too
+  assert.equal(chooseOwnerFor({ cwd: 'C:\\work\\a', launchCwd: 'E:\\elsewhere' }, instances, true), 3);
+});
+
+test('a chat whose Claude process has ended no longer counts as working', () => {
+  const clock = fakeClock();
+  const alive = new Set([111]);
+  const router = new SessionRouter({ notify: () => {}, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer, isAlive: (pid) => alive.has(pid) });
+  router.handle(ev('working', 'A', { claudePid: 111 }));
+  router.handle(ev('working', 'B', { claudePid: 222 }));
+  router.handle(ev('working', 'C'));
+  assert.deepEqual(router.working().map((w) => w.sessionId).sort(), ['A', 'C'], 'B\'s process is gone; C has no pid, so it is kept');
+  alive.delete(111);
+  assert.deepEqual(router.working().map((w) => w.sessionId), ['C']);
 });

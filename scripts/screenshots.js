@@ -45,17 +45,36 @@ function chat(name, title) {
       add({ type: 'user', isSidechain: false, promptId, turnOrigin: 'task_notification', promptSource: 'system', origin: { kind: 'task-notification' }, message: { role: 'user', content: `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n</task-notification>` } });
       titled();
     },
-    stop(promptId, runningIds) {
+    claudeSays(text) {
+      add({ type: 'assistant', isSidechain: false, timestamp: new Date().toISOString(), message: { role: 'assistant', content: [{ type: 'text', text }], stop_reason: 'end_turn' } });
+    },
+    goalVerdict(met) {
+      add({ type: 'attachment', isSidechain: false, timestamp: new Date().toISOString(), attachment: { type: 'goal_status', met, condition: 'all tests pass' } });
+    },
+    startsServer(id, promptId) {
+      add({ type: 'user', isSidechain: false, promptId, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: `Command running in background with ID: ${id}` }] }, toolUseResult: { stdout: '', stderr: '', backgroundTaskId: id } });
+    },
+    stop(promptId, runningIds, extraTasks = []) {
       const tasks = runningIds.map((id) => ({ id, type: 'subagent', status: 'running', description: `research ${id}`, agent_type: 'general-purpose' }));
-      const payload = { session_id: `demo-${name}`, transcript_path: file, cwd: WORK, hook_event_name: 'Stop', stop_hook_active: false, prompt_id: promptId, background_tasks: tasks, session_crons: [] };
-      const r = spawnSync(process.execPath, [path.join(HOOK_DIR, 'on-stop.js')], {
-        input: JSON.stringify(payload),
-        env: { ...process.env, USERPROFILE: HOME, HOME, CLAUDE_NOTIFIER_DRY_RUN: '1' },
-        encoding: 'utf8', timeout: 15000,
-      });
-      if (r.status !== 0) throw new Error(`hook failed: ${r.stderr}`);
+      hook('on-stop.js', { session_id: `demo-${name}`, transcript_path: file, cwd: WORK, hook_event_name: 'Stop', stop_hook_active: false, prompt_id: promptId, background_tasks: [...tasks, ...extraTasks], session_crons: [] });
+    },
+    stopFailure(error) {
+      hook('on-stop-failure.js', { session_id: `demo-${name}`, transcript_path: file, cwd: WORK, hook_event_name: 'StopFailure', error, error_details: '429 Too Many Requests' });
     },
   };
+}
+
+/**
+ * Run one real hook. Finishes are confirmed after 2 s quiet here (15 s in real use).
+ * @param {string} script @param {object} payload
+ */
+function hook(script, payload) {
+  const r = spawnSync(process.execPath, [path.join(HOOK_DIR, script)], {
+    input: JSON.stringify(payload),
+    env: { ...process.env, USERPROFILE: HOME, HOME, CLAUDE_NOTIFIER_DRY_RUN: '1', CLAUDE_NOTIFIER_CONFIRM_MS: '2000', CLAUDE_NOTIFIER_LONG_CONFIRM_MS: '20000', CLAUDE_NOTIFIER_CONFIRM_POLL_MS: '200' },
+    encoding: 'utf8', timeout: 15000,
+  });
+  if (r.status !== 0) throw new Error(`hook failed: ${r.stderr}`);
 }
 
 let browser;
@@ -132,6 +151,44 @@ let browser;
   await toast('Demo chat C');
   await idle();
   await shot('7-chat-c-done');
+
+  await clearToasts();
+
+  // Scenario 3 (99.2.0): the turn ended on an API error (StopFailure, not Stop).
+  const d = chat('d', 'Demo chat D: migrate the database');
+  d.youSay('migrate the database to the new schema', 'd1');
+  d.stopFailure('rate_limit');
+  await toast('Demo chat D');
+  await shot('8-stopped-on-rate-limit');
+  await clearToasts();
+
+  // Scenario 4 (99.2.0): /goal. A "not met" verdict means Claude goes on: no ring.
+  const e = chat('e', 'Demo chat E: make all tests pass');
+  e.youSay('<command-message>goal</command-message>\n<command-name>/goal</command-name>\n<command-args>all tests pass</command-args>', 'e1');
+  e.claudeSays('Fixed 3 of 5 failing tests.');
+  e.stop('e1', []);
+  await page.waitForTimeout(1500);
+  e.goalVerdict(false); // the evaluator, ~6 s later in real use
+  e.claudeSays('Continuing with the last 2 tests.');
+  await page.waitForTimeout(4500); // past the 2 s confirm wait: no toast may appear
+  await shot('9-goal-not-met-no-ring');
+  e.claudeSays('All 5 tests pass now.');
+  e.stop('e1', []);
+  await page.waitForTimeout(1000);
+  e.goalVerdict(true);
+  await toast('Demo chat E');
+  await shot('10-goal-met-rings');
+  await clearToasts();
+
+  // Scenario 5 (99.2.0): a dev server started for this request never ends by itself.
+  const g = chat('g', 'Demo chat G: start the dev server');
+  g.youSay('start the dev server and tell me the URL', 'g1');
+  g.startsServer('srv1', 'g1');
+  g.claudeSays('The dev server runs at http://localhost:5173');
+  g.stop('g1', [], [{ id: 'srv1', type: 'shell', status: 'running', description: 'Start the Vite dev server', command: 'npm run dev' }]);
+  await toast('Demo chat G');
+  await idle();
+  await shot('11-dev-server-left-running-rings');
 
   const toastsNow = await page.locator('.notification-toast').count();
   console.log(`toasts on screen at the end: ${toastsNow}`);
